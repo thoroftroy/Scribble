@@ -33,7 +33,8 @@ import dev.wonderdesk.shared.*
 data class Seg(val start: Int, val end: Int, val table: Boolean)
 
 private fun isRow(line: String) = line.trimStart().startsWith("|")
-private fun isSeparator(line: String) = isRow(line) && line.trim().trim('|').split('|').all { it.trim().matches(Regex(":?-{1,}:?")) } && line.contains('-')
+private val RX_SEP_CELL = Regex(":?-{1,}:?")
+private fun isSeparator(line: String) = isRow(line) && line.trim().trim('|').split('|').all { RX_SEP_CELL.matches(it.trim()) } && line.contains('-')
 
 /** Splits a note into text and table pieces. A table is a header row, a separator row and any rows after, all starting with a pipe. */
 fun splitSegments(text: String): List<Seg> {

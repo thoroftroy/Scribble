@@ -1,5 +1,11 @@
 # Scribble changelog
 
+## v0.11.0
+
+- **Long notes no longer freeze while you type.** Formatting a note used to rebuild its patterns for every line on every key press; on a long note with tables that took most of each frame. Typing is now much smoother
+- **Select across tables.** When a selection reaches a table, tap Extend the selection across the table to carry on through it. The note then shows its tables as text so one selection can cover text, tables and text, and Copy and Cut take all of it. Show tables puts the grids back
+- Opening a text file from Ripple, Wayfinder or another app now always opens that file (it could open Scribble without it), and a file that takes a moment to arrive shows that it is on its way
+
 ## v0.10.2
 
 - Fixed the thin bright horizontal lines across the moving background: the strips of light were drawn overlapping by a pixel, so every strip edge showed. They now meet exactly and fade smoothly

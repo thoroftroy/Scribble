@@ -142,7 +142,10 @@ fun ScribbleApp() {
     val incoming by MainActivity.pendingIntent
     LaunchedEffect(loaded, incoming) {
         if (!loaded) return@LaunchedEffect
-        val intent = incoming ?: (context as ComponentActivity).intent.also { (context as ComponentActivity).intent = Intent() }
+        // Take the request once: onNewIntent also stores it as the activity's intent, which used to be handled a second time.
+        val act = context as ComponentActivity
+        val intent = incoming ?: act.intent
+        act.intent = Intent()
         MainActivity.pendingIntent.value = null
         intent?.getStringExtra("open")?.let { id -> if (notes.any { it.id == id }) openId = id }
         if (intent?.getBooleanExtra("new", false) == true) newNote()
@@ -158,7 +161,17 @@ fun ScribbleApp() {
                 // With all-files access, edit the real file in place; otherwise bring a copy in as a note.
                 val doc = if (Documents.canEditAll()) Documents.uriToPath(context, uri)?.let { Documents.open(it) } else null
                 if (doc != null) { externals.removeAll { it.id == doc.id }; externals.add(doc); openId = doc.id }
-                else runCatching { readText(context, uri) }.onSuccess { (t, name) -> newNote(t, name) }.onFailure { toast.value(it.message ?: "Couldn't open that file") }
+                // Read off the main thread: a file from a computer (Ripple) streams over the network as it is read.
+                else {
+                    // A file on a computer can take a few seconds (Ripple connects first): say so instead of looking stuck.
+                    val slow = scope.launch { delay(1000); android.widget.Toast.makeText(context, "Opening the file from your computer…", android.widget.Toast.LENGTH_SHORT).show() }
+                    val r = withContext(Dispatchers.IO) { runCatching { readText(context, uri) } }
+                    slow.cancel()
+                    r.onSuccess { (t, name) -> newNote(t, name) }.onFailure {
+                        val msg = "Couldn't open that file: " + (it.message ?: it.javaClass.simpleName)
+                        android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
             }
         }
     }
@@ -532,6 +545,18 @@ private fun NoteCard(n: Note, store: NoteStore, onClick: () -> Unit, trash: Bool
 
 /* ------------------------------------------ text editor --------------------------------------- */
 
+/** Counts words without building a list of them (this runs on every key press). */
+fun countWords(t: String): Int {
+    // Same rule as Note.words: a run of non-space characters counts if it has a letter or digit in it.
+    var n = 0; var inWord = false; var counted = false
+    for (c in t) {
+        if (c.isWhitespace()) { inWord = false; continue }
+        if (!inWord) { inWord = true; counted = false }
+        if (!counted && c.isLetterOrDigit()) { n++; counted = true }
+    }
+    return n
+}
+
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, onOpenLink: (String) -> Unit, onChange: (Note) -> Unit, onClose: () -> Unit, onDelete: () -> Unit, onNewFolder: (String) -> Unit) {
@@ -552,6 +577,14 @@ private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, 
     var selecting by remember(note.id) { mutableStateOf(false) }
     var anchor by remember(note.id) { mutableIntStateOf(0) }
     var bodyFocused by remember { mutableStateOf(false) }
+    // Tables are edited as grids, which splits the note into separate fields. To select across a table the note is shown
+    // as one field (tables as their Markdown text) until you switch back.
+    var tablesAsText by remember(note.id) { mutableStateOf(false) }
+    val bodyFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    var singleFocused by remember { mutableStateOf(false) }
+    // Which piece of a note split by tables has focus. Each piece reports its own focus, so a piece that is not focused
+    // must not clear the flag for the one that is.
+    var focusedSeg by remember { mutableIntStateOf(-1) }
     var insertOpen by remember { mutableStateOf(false) }
     var cursorKeys by rememberSaveable { mutableStateOf(false) }
     val linkTitles = remember(allNotes.size) { allNotes.filter { it.trashed == 0L && it.id != note.id && !it.sketch }.sortedByDescending { it.updated }.map { it.displayTitle } }
@@ -608,7 +641,8 @@ private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, 
     var preview by rememberSaveable(note.id) { mutableStateOf(note.body.isNotBlank() && context.prefs("scribble").getBoolean("openInPreview", false)) }
     // Writing: the scene slows right down so it never pulls at your eye, and every hundred words you add gets a small burst.
     SceneMoodEffect(SceneMood(energy = .4f, glyphs = listOf("✎", "¶", "•", "·")))
-    val hundreds = remember(body.text) { body.text.split(Regex("\\s+")).count { it.isNotBlank() } / 100 }
+    val wordCount = remember(body.text) { countWords(body.text) }
+    val hundreds = wordCount / 100
     var bestHundreds by remember(note.id) { mutableIntStateOf(hundreds) }
     LaunchedEffect(hundreds) { if (hundreds > bestHundreds) { bestHundreds = hundreds; WonderMood.celebrate(listOf("${hundreds * 100}", "✎", "✦")) } }
     // Each letter you type floats up through the scene and fades, and the pages drift faster while you are writing.
@@ -666,12 +700,38 @@ private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, 
                     MarkdownView(body.text, onToggle = { line -> setBody(TextFieldValue(toggleLine(body.text, line))) }, onLink = onOpenLink, onReplace = { setBody(TextFieldValue(it)) })
                 } else {
                     val segs = remember(body.text) { splitSegments(body.text) }
+                    val hasTables = segs.any { it.table }
+                    val sel = body.selection
+                    val crossesTable = hasTables && !sel.collapsed && segs.none { !it.table && sel.min >= it.start && sel.max <= it.end }
+                    val single = !hasTables || tablesAsText || crossesTable
+                    LaunchedEffect(single, hasTables) {
+                        // The field that had focus has just been replaced; hand focus to the whole-note field so the selection shows.
+                        if (single && hasTables) repeat(20) { k ->
+                            androidx.compose.runtime.withFrameNanos { }
+                            if (singleFocused) return@LaunchedEffect
+                            runCatching { bodyFocus.requestFocus() }
+                            delay(40)
+                        }
+                    }
+                    // Inserting or pasting a table splits the note into new pieces; move focus to the piece that holds the cursor,
+                    // or the next key press would land in whichever piece happened to have focus before.
+                    val segFocus = remember(segs.size) { List(segs.size) { androidx.compose.ui.focus.FocusRequester() } }
+                    LaunchedEffect(segs.size, single) {
+                        val at = segs.indexOfLast { !it.table && body.selection.start in it.start..it.end }
+                        if (single || focusedSeg < 0 || at < 0 || at == focusedSeg) return@LaunchedEffect
+                        androidx.compose.runtime.withFrameNanos { }
+                        runCatching { segFocus[at].requestFocus() }
+                    }
+                    if (single && hasTables) Row(Modifier.fillMaxWidth().padding(vertical = 6.dp).clip(RoundedCornerShape(10.dp)).background(p.accent.copy(alpha = .12f)).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Tables show as text so you can select across them", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = p.text)
+                        TextButton(onClick = { tablesAsText = false; setBody(body.copy(selection = TextRange(sel.max)), snapshot = false) }) { Text("Show tables") }
+                    }
                     val onBody: (TextFieldValue) -> Unit = { v ->
                         val cont = continueList(body.text, v.text, v.selection.start)
                         val table = if (cont == null) convertPastedTable(body, v, context) else null
                         if (cont != null) setBody(TextFieldValue(cont.first, TextRange(cont.second))) else if (table != null) setBody(table) else setBody(v)
                     }
-                    if (segs.none { it.table }) BasicTextField(body, onBody, Modifier.fillMaxWidth().defaultMinSize(minHeight = 400.dp).bringIntoViewRequester(bring).onFocusChanged { bodyFocused = it.isFocused }.drawBehind {
+                    if (single) BasicTextField(body, onBody, Modifier.fillMaxWidth().defaultMinSize(minHeight = 400.dp).focusRequester(bodyFocus).bringIntoViewRequester(bring).onFocusChanged { bodyFocused = it.isFocused; singleFocused = it.isFocused }.drawBehind {
                     // A rule under each real line of text (headings are taller), then evenly spaced below the last one.
                     val step = lineHeight.toPx()
                     val lay = bodyLayout
@@ -693,16 +753,25 @@ private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, 
                                 setBody(TextFieldValue(nt, TextRange(body.selection.start.coerceAtMost(nt.length), body.selection.end.coerceAtMost(nt.length))))
                             } else {
                                 val shown = if (i + 1 < segs.size && segs[i + 1].table) raw.removeSuffix("\n") else raw
-                                val inSeg = body.selection.start in sg.start..sg.end
+                                val inSeg = body.selection.start in sg.start..sg.end && segs.indexOfLast { !it.table && body.selection.start in it.start..it.end } == i
                                 val local = if (inSeg) TextRange((body.selection.start - sg.start).coerceIn(0, shown.length), (body.selection.end - sg.start).coerceIn(0, shown.length)) else TextRange.Zero
                                 BasicTextField(TextFieldValue(shown, local), { v -> onBody(TextFieldValue(body.text.replaceRange(sg.start, sg.end, v.text + raw.substring(shown.length)), TextRange(sg.start + v.selection.start, sg.start + v.selection.end))) },
-                                    Modifier.fillMaxWidth().defaultMinSize(minHeight = if (i == segs.lastIndex) 240.dp else 30.dp).onFocusChanged { bodyFocused = it.isFocused }.drawBehind {
+                                    Modifier.fillMaxWidth().defaultMinSize(minHeight = if (i == segs.lastIndex) 240.dp else 30.dp).focusRequester(segFocus[i]).onFocusChanged { if (it.isFocused) { focusedSeg = i; bodyFocused = true } else if (focusedSeg == i) { focusedSeg = -1; bodyFocused = false } }.drawBehind {
                                         val step = lineHeight.toPx()
                                         var y = step - 2
                                         if (showRules) while (y < size.height) { drawLine(ruled, Offset(0f, y), Offset(size.width, y), 1.5f); y += step }
                                     }, textStyle = MaterialTheme.typography.bodyLarge.copy(color = p.text, lineHeight = lineHeight, fontSize = fontPx.sp, fontFamily = if (mono) androidx.compose.ui.text.font.FontFamily.Monospace else MaterialTheme.typography.bodyLarge.fontFamily), cursorBrush = SolidColor(p.accent), onTextLayout = { bodyLayout = it }, visualTransformation = live,
                     keyboardOptions = KeyboardOptions(capitalization = if (sp.getBoolean("caps", true)) KeyboardCapitalization.Sentences else KeyboardCapitalization.None, autoCorrect = sp.getBoolean("autoCorrect", true)),
-                    decorationBox = { inner -> if (false) Text("", style = MaterialTheme.typography.bodyLarge, color = p.secondaryText.copy(alpha = .6f)); inner() })
+                    decorationBox = { inner -> inner() })
+                                // A selection that reaches the edge of a table can carry on across it.
+                                val toNext = inSeg && !local.collapsed && local.max == shown.length && i + 1 < segs.size && segs[i + 1].table
+                                val toPrev = inSeg && !local.collapsed && local.min == 0 && i > 0 && segs[i - 1].table
+                                if (toNext || toPrev) Text(if (toNext) "Extend the selection across the table below" else "Extend the selection across the table above",
+                                    Modifier.padding(vertical = 4.dp).clip(RoundedCornerShape(16.dp)).background(p.accent.copy(alpha = .14f)).clickable {
+                                        val a = sel.min; val b = sel.max
+                                        tablesAsText = true
+                                        setBody(body.copy(selection = if (toNext) TextRange(a, segs[i + 1].end) else TextRange(segs[i - 1].start, b)), snapshot = false)
+                                    }.padding(horizontal = 12.dp, vertical = 6.dp), color = p.accent, style = MaterialTheme.typography.labelLarge)
 
                             }
                         }
@@ -724,7 +793,7 @@ private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, 
                 } else FormatBar(body, onChange = { setBody(it) }, onMore = { cursorKeys = true })
             }
             if (context.prefs("scribble").getBoolean("showStats", true)) Row(Modifier.fillMaxWidth().background(p.panel.copy(alpha = .7f)).padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                val words = current.copy(title = title, body = body.text).words
+                val words = wordCount + countWords(title)
                 Text("$words word${if (words == 1) "" else "s"} · ${body.text.length} characters · ${(words / 220).coerceAtLeast(if (words > 0) 1 else 0)} min read",
                     style = MaterialTheme.typography.labelMedium, color = p.secondaryText, modifier = Modifier.weight(1f))
                 current.checklist?.let { (d, t) -> Text("☑ $d/$t", style = MaterialTheme.typography.labelMedium, color = p.accent) }

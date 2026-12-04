@@ -34,8 +34,31 @@ import dev.wonderdesk.shared.wonderPalette
  * `code`, ~~struck~~, ==highlight==, [[links]], #tags, quotes and ticked tasks), while the marks themselves stay
  * visible but faint so you can still edit them. The text is never changed, only how it looks.
  */
+
+/** Compiled once: compiling these for every line on every key press froze long notes. */
+private val RX_HEAD = Regex("^(#{1,6}) ")
+private val RX_BULLET = Regex("^([-*+]|\\d+[.)]) ")
+private val RX_RULE = Regex("^(-{3,}|\\*{3,}|_{3,})$")
+private val RX_CODE = Regex("`[^`\\n]+`")
+private val RX_BOLD = Regex("\\*\\*[^*\\n]+\\*\\*|__[^_\\n]+__")
+private val RX_ITALIC = Regex("(?<![*\\w])\\*[^*\\n]+\\*(?!\\*)|(?<![_\\w])_[^_\\n]+_(?![_\\w])")
+private val RX_STRIKE = Regex("~~[^~\\n]+~~")
+private val RX_MARK = Regex("==[^=\\n]+==")
+private val RX_WIKI = Regex("!?\\[\\[[^\\]\\n]+\\]\\]")
+private val RX_LINK = Regex("!?\\[([^\\]\\n]+)\\]\\(([^)\\n]+)\\)")
+private val RX_TAG = Regex("(?<=^|\\s)#[\\p{L}\\d_/-]*\\p{L}[\\p{L}\\d_/-]*")
+
 class LiveMarkdown(private val p: WonderPalette, private val baseSize: Int) : VisualTransformation {
-    override fun filter(text: AnnotatedString): TransformedText = TransformedText(style(text.text), OffsetMapping.Identity)
+    override fun filter(text: AnnotatedString): TransformedText {
+        // A note split by tables has several fields; each keeps its last result, so only the piece being edited is restyled.
+        val t = text.text
+        cache[t]?.let { return TransformedText(it, OffsetMapping.Identity) }
+        val styled = style(t)
+        if (cache.size > 24) cache.clear()
+        cache[t] = styled
+        return TransformedText(styled, OffsetMapping.Identity)
+    }
+    private val cache = HashMap<String, AnnotatedString>()
 
     private val faint get() = SpanStyle(color = p.secondaryText.copy(alpha = .55f))
 
@@ -52,7 +75,7 @@ class LiveMarkdown(private val p: WonderPalette, private val baseSize: Int) : Vi
                 t.startsWith("```") -> { inFence = !inFence; b.addStyle(faint.copy(fontFamily = FontFamily.Monospace), lineStart, end) }
                 inFence -> b.addStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = p.text.copy(alpha = .06f)), lineStart, end)
                 else -> {
-                    val h = Regex("^(#{1,6}) ").find(t)
+                    val h = RX_HEAD.find(t)
                     if (h != null) {
                         val level = h.groupValues[1].length
                         // Headings stay within the line height so the ruled lines still line up.
@@ -67,8 +90,8 @@ class LiveMarkdown(private val p: WonderPalette, private val baseSize: Int) : Vi
                         b.addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = p.secondaryText), lineStart + lead + box, end)
                     } else if (t.startsWith("- [ ] ") || t.startsWith("☐ ")) {
                         b.addStyle(SpanStyle(color = p.accent, fontWeight = FontWeight.Bold), lineStart + lead, lineStart + lead + if (t.startsWith("☐ ")) 2 else 6)
-                    } else Regex("^([-*+]|\\d+[.)]) ").find(t)?.let { b.addStyle(SpanStyle(color = p.accent, fontWeight = FontWeight.Bold), lineStart + lead, lineStart + lead + it.value.length - 1) }
-                    if (t.matches(Regex("^(-{3,}|\\*{3,}|_{3,})$"))) b.addStyle(faint, lineStart, end)
+                    } else RX_BULLET.find(t)?.let { b.addStyle(SpanStyle(color = p.accent, fontWeight = FontWeight.Bold), lineStart + lead, lineStart + lead + it.value.length - 1) }
+                    if (RX_RULE.matches(t)) b.addStyle(faint, lineStart, end)
                     inline(line, lineStart, b)
                 }
             }
@@ -84,19 +107,19 @@ class LiveMarkdown(private val p: WonderPalette, private val baseSize: Int) : Vi
                 b.addStyle(style, s, e); b.addStyle(faint, s, s + open); b.addStyle(faint, e - close, e)
             }
         }
-        mark(Regex("`[^`\\n]+`"), 1, 1, SpanStyle(fontFamily = FontFamily.Monospace, background = p.text.copy(alpha = .08f)))
-        mark(Regex("\\*\\*[^*\\n]+\\*\\*|__[^_\\n]+__"), 2, 2, SpanStyle(fontWeight = FontWeight.Bold))
-        mark(Regex("(?<![*\\w])\\*[^*\\n]+\\*(?!\\*)|(?<![_\\w])_[^_\\n]+_(?![_\\w])"), 1, 1, SpanStyle(fontStyle = FontStyle.Italic))
-        mark(Regex("~~[^~\\n]+~~"), 2, 2, SpanStyle(textDecoration = TextDecoration.LineThrough))
-        mark(Regex("==[^=\\n]+=="), 2, 2, SpanStyle(background = Color(0x66FFD54F)))
-        mark(Regex("!?\\[\\[[^\\]\\n]+\\]\\]"), 2, 2, SpanStyle(color = p.accent, fontWeight = FontWeight.Medium))
-        for (m in Regex("!?\\[([^\\]\\n]+)\\]\\(([^)\\n]+)\\)").findAll(line)) {
+        mark(RX_CODE, 1, 1, SpanStyle(fontFamily = FontFamily.Monospace, background = p.text.copy(alpha = .08f)))
+        mark(RX_BOLD, 2, 2, SpanStyle(fontWeight = FontWeight.Bold))
+        mark(RX_ITALIC, 1, 1, SpanStyle(fontStyle = FontStyle.Italic))
+        mark(RX_STRIKE, 2, 2, SpanStyle(textDecoration = TextDecoration.LineThrough))
+        mark(RX_MARK, 2, 2, SpanStyle(background = Color(0x66FFD54F)))
+        mark(RX_WIKI, 2, 2, SpanStyle(color = p.accent, fontWeight = FontWeight.Medium))
+        for (m in RX_LINK.findAll(line)) {
             val s = at + m.range.first; val e = at + m.range.last + 1
             val textEnd = at + m.groups[1]!!.range.last + 1
             b.addStyle(SpanStyle(color = p.accent, textDecoration = TextDecoration.Underline), s, textEnd + 1)
             b.addStyle(faint, textEnd + 1, e)
         }
-        for (m in Regex("(?<=^|\\s)#[\\p{L}\\d_/-]*\\p{L}[\\p{L}\\d_/-]*").findAll(line))
+        for (m in RX_TAG.findAll(line))
             b.addStyle(SpanStyle(color = p.accent, background = p.accent.copy(alpha = .10f)), at + m.range.first, at + m.range.last + 1)
     }
 }
