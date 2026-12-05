@@ -32,9 +32,21 @@ data class Note(
         val total = lines.count { isTodo(it) }
         return if (total == 0) null else lines.count { isDone(it) } to total
     }
-    val words: Int get() = (title + " " + body).split(Regex("\\s+")).count { it.any(Char::isLetterOrDigit) }
-    /** [[Wiki links]] in this note. */
-    val links: Set<String> get() = Regex("\\[\\[([^\\]|#]+)").findAll(body).map { it.groupValues[1].trim().lowercase() }.toSet()
+    val words: Int get() = (title + " " + body).split(RX_SPACES).count { it.any(Char::isLetterOrDigit) }
+    /** [[Wiki links]] in this note. Cached per body text: backlinks scan every note in the vault, so this must stay cheap. */
+    val links: Set<String> get() = wikiLinks(body)
+}
+
+private val RX_SPACES = Regex("\\s+")
+private val RX_WIKI_TARGET = Regex("\\[\\[([^\\]|#\\n]+)")
+private val linkCache = java.util.Collections.synchronizedMap(java.util.WeakHashMap<String, Set<String>>())
+
+fun wikiLinks(body: String): Set<String> {
+    if (!body.contains("[[")) return emptySet()
+    linkCache[body]?.let { return it }
+    val found = RX_WIKI_TARGET.findAll(body).map { it.groupValues[1].trim().lowercase() }.toSet()
+    linkCache[body] = found
+    return found
 }
 
 fun isTodo(l: String) = l.trimStart().let { it.startsWith("☐ ") || it.startsWith("☑ ") || it.startsWith("- [ ] ") || it.startsWith("- [x] ", true) }

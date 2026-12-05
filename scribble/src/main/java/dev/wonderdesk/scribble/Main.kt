@@ -779,7 +779,11 @@ private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, 
                 }
                 // Backlinks, like Obsidian: every note that links here, while you edit as well as in preview.
                 val me = (title.ifBlank { current.displayTitle }).lowercase()
-                val back = remember(allNotes, me) { allNotes.filter { it.id != current.id && it.trashed == 0L && me in it.links } }
+                // Worked out off the main thread: scanning a big vault on every autosave froze typing (12-04 ANR report).
+                val back by produceState(emptyList<Note>(), allNotes.size, me) {
+                    val all = allNotes.toList(); val id = current.id
+                    value = withContext(Dispatchers.Default) { all.filter { it.id != id && it.trashed == 0L && me in it.links } }
+                }
                 if (back.isNotEmpty()) {
                     Spacer(Modifier.height(24.dp)); SectionLabel("Linked from ${back.size} note${if (back.size == 1) "" else "s"}")
                     back.forEach { b -> Text("↩ " + b.displayTitle, Modifier.clickable { onOpenLink(b.displayTitle) }.padding(vertical = 6.dp), color = p.accent, style = MaterialTheme.typography.bodyLarge) }

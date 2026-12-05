@@ -1,5 +1,9 @@
 # Scribble changelog
 
+## v0.11.1
+
+- **No more freeze while editing in a big vault.** Finding the notes that link to the one you are editing read every note in the vault on each save, on the screen's own thread, so typing could stall and Android reported Scribble as not responding. Each note's links are now remembered and the search runs in the background
+
 ## v0.11.0
 
 - **Long notes no longer freeze while you type.** Formatting a note used to rebuild its patterns for every line on every key press; on a long note with tables that took most of each frame. Typing is now much smoother
