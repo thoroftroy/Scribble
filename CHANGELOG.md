@@ -1,5 +1,9 @@
 # Scribble changelog
 
+## v0.12.1
+
+- **Says what is on your computer.** A Ripple notepad (a note Ripple keeps in step with a computer) shows a bright "Shared with your computer through Ripple" tag above its title, the same tag Memories and Wayfinder use. Opening a text file from a computer says plainly that Scribble saved a copy on this phone and the computer's file stays as it was
+
 ## v0.12.0
 
 - **Print or save as PDF.** A note's menu now has Print or save as PDF: headings, bold and italic, lists, ticked and unticked tasks, tables, quotes and code come out as a clean page, and Android's print screen offers Save as PDF as well as your printers

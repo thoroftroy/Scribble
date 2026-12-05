@@ -167,7 +167,12 @@ fun ScribbleApp() {
                     val slow = scope.launch { delay(1000); android.widget.Toast.makeText(context, "Opening the file from your computer…", android.widget.Toast.LENGTH_SHORT).show() }
                     val r = withContext(Dispatchers.IO) { runCatching { readText(context, uri) } }
                     slow.cancel()
-                    r.onSuccess { (t, name) -> newNote(t, name) }.onFailure {
+                    r.onSuccess { (t, name) ->
+                        newNote(t, name)
+                        // A file from a computer arrives as a copy: make clear that editing it here doesn't change the computer's file.
+                        if (uri.authority?.startsWith("dev.wonderdesk.ripple") == true)
+                            android.widget.Toast.makeText(context, "Saved a copy of $name on this phone. The file on your computer stays as it was.", android.widget.Toast.LENGTH_LONG).show()
+                    }.onFailure {
                         val msg = "Couldn't open that file: " + (it.message ?: it.javaClass.simpleName)
                         android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
                     }
@@ -685,6 +690,8 @@ private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, 
         // The paper is a little see-through, so the scene behind (and the letters you type floating up in it) shows faintly.
         Column(Modifier.fillMaxSize().background(bg.copy(alpha = .8f))) {
             Column(Modifier.weight(1f).verticalScroll(bodyScroll).padding(horizontal = 20.dp, vertical = 12.dp)) {
+                // A Ripple notepad is a file on this phone that Ripple keeps in step with a computer: say so where it can't be missed.
+                if (note.external.contains("/Ripple Notes/")) OnComputerBadge(Modifier.padding(bottom = 8.dp), "Shared with your computer through Ripple")
                 BasicTextField(title, { title = it.take(200).replace("\n", "") }, Modifier.fillMaxWidth().focusRequester(titleFocus),
                     textStyle = MaterialTheme.typography.headlineSmall.copy(color = p.text, fontWeight = FontWeight.SemiBold),
                     cursorBrush = SolidColor(p.accent), keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
