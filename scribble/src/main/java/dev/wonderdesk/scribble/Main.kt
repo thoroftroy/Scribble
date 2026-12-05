@@ -672,6 +672,7 @@ private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, 
             WonderMenuItem("Find and replace", WonderIcons.Search) { find = true },
             WonderMenuItem("Paper colour", WonderIcons.Palette) { colorMenu = true },
             WonderMenuItem(if (current.folder.isEmpty()) "Move to folder" else "Folder: ${current.folder}", WonderIcons.DriveFileMove) { folderMenu = true },
+            WonderMenuItem("Print or save as PDF", WonderIcons.Print) { NotePrinter.print(context, title.ifBlank { current.displayTitle }, body.text) },
             WonderMenuItem("Export as file", WonderIcons.Download) { exporter.launch((title.ifBlank { current.displayTitle }).replace(Regex("[\\\\/:*?\"<>|]"), "_") + ".md") },
             WonderMenuItem("Move to trash", WonderIcons.Delete, danger = true) { onDelete() },
         )

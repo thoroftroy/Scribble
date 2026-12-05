@@ -1,5 +1,9 @@
 # Scribble changelog
 
+## v0.12.0
+
+- **Print or save as PDF.** A note's menu now has Print or save as PDF: headings, bold and italic, lists, ticked and unticked tasks, tables, quotes and code come out as a clean page, and Android's print screen offers Save as PDF as well as your printers
+
 ## v0.11.1
 
 - **No more freeze while editing in a big vault.** Finding the notes that link to the one you open read every note in the vault on the screen's own thread, each time a note opened or its title changed, so a big vault could stall the editor and Android reported Scribble as not responding. Each note's links are now remembered and the search runs in the background
