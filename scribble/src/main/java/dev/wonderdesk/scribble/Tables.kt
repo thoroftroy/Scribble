@@ -20,6 +20,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -111,7 +113,9 @@ fun TableEditor(markdown: String, onChange: (String) -> Unit) {
     val grid = remember(markdown) { parseGrid(markdown) }
     fun commit(g: Grid) = onChange(gridToMarkdown(g))
     val cols = grid.cols
-    val cellW = 116.dp; val rowH = 44.dp
+    val rowH = 44.dp
+    // Each column is as wide as its longest cell needs, up to a limit; longer text wraps onto more lines and the row grows.
+    val colW = remember(grid) { (0 until cols).map { c -> val n = grid.rows.maxOfOrNull { it.getOrElse(c) { "" }.length } ?: 0; (24 + n * 8).coerceIn(96, 210).dp } }
     val rowPx = with(LocalDensity.current) { rowH.toPx() }
     var colMenu by remember { mutableStateOf<Int?>(null) }
     var rowMenu by remember { mutableStateOf<Int?>(null) }
@@ -120,7 +124,7 @@ fun TableEditor(markdown: String, onChange: (String) -> Unit) {
             Column {
                 grid.rows.forEachIndexed { r, row ->
                     var drag by remember(markdown, r) { mutableStateOf(0f) }
-                    Row(Modifier.height(rowH).background(if (r == 0) p.accent.copy(alpha = .16f) else if (r % 2 == 0) p.panel.copy(alpha = .5f) else androidx.compose.ui.graphics.Color.Transparent), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.height(IntrinsicSize.Min).heightIn(min = rowH).background(if (r == 0) p.accent.copy(alpha = .16f) else if (r % 2 == 0) p.panel.copy(alpha = .5f) else androidx.compose.ui.graphics.Color.Transparent), verticalAlignment = Alignment.CenterVertically) {
                         // handle: tap for row options, drag up or down to move the row
                         Box(Modifier.width(30.dp).fillMaxHeight().pointerInput(markdown, r) {
                             detectDragGestures(onDragEnd = { drag = 0f }, onDragCancel = { drag = 0f }) { change, amount ->
@@ -148,11 +152,20 @@ fun TableEditor(markdown: String, onChange: (String) -> Unit) {
                             }
                         }
                         for (c in 0 until cols) {
-                            Box(Modifier.width(cellW).fillMaxHeight().border(.5.dp, p.panelBorder.copy(alpha = .6f)).padding(horizontal = 8.dp), contentAlignment = when (grid.align.getOrElse(c) { 'l' }) { 'c' -> Alignment.Center; 'r' -> Alignment.CenterEnd; else -> Alignment.CenterStart }) {
-                                BasicTextField(row.getOrElse(c) { "" }, { v -> commit(grid.copy(rows = grid.rows.mapIndexed { ri, rr -> if (ri == r) (rr + List((c + 1 - rr.size).coerceAtLeast(0)) { "" }).mapIndexed { ci, s -> if (ci == c) v.replace("\n", " ") else s } else rr })) },
-                                    Modifier.fillMaxWidth(), singleLine = true, cursorBrush = SolidColor(p.accent),
+                            // The note keeps cells trimmed, so the cell remembers exactly what you typed (spaces at the end included)
+                            // and only takes the note's text when it really changed, such as after a sort or a row move.
+                            val stored = row.getOrElse(c) { "" }
+                            var local by remember(r, c) { mutableStateOf(TextFieldValue(stored, TextRange(stored.length))) }
+                            if (local.text.trim() != stored) local = TextFieldValue(stored, TextRange(stored.length))
+                            Box(Modifier.width(colW[c]).fillMaxHeight().border(.5.dp, p.panelBorder.copy(alpha = .6f)).padding(start = 8.dp, end = if (r == 0) 22.dp else 8.dp, top = 8.dp, bottom = 8.dp), contentAlignment = when (grid.align.getOrElse(c) { 'l' }) { 'c' -> Alignment.Center; 'r' -> Alignment.CenterEnd; else -> Alignment.CenterStart }) {
+                                BasicTextField(local, { v0 ->
+                                        val v = if (v0.text.contains('\n')) v0.copy(text = v0.text.replace("\n", " ")) else v0
+                                        local = v
+                                        if (v.text.trim() != stored) commit(grid.copy(rows = grid.rows.mapIndexed { ri, rr -> if (ri == r) (rr + List((c + 1 - rr.size).coerceAtLeast(0)) { "" }).mapIndexed { ci, s -> if (ci == c) v.text else s } else rr }))
+                                    },
+                                    Modifier.fillMaxWidth(), singleLine = false, cursorBrush = SolidColor(p.accent),
                                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = p.text, fontWeight = if (r == 0) FontWeight.Bold else FontWeight.Normal, textAlign = when (grid.align.getOrElse(c) { 'l' }) { 'c' -> TextAlign.Center; 'r' -> TextAlign.End; else -> TextAlign.Start }))
-                                if (r == 0) Box(Modifier.align(Alignment.TopEnd).size(22.dp).clickable { colMenu = c }, contentAlignment = Alignment.Center) { Text("▾", color = p.secondaryText, style = MaterialTheme.typography.labelSmall) }
+                                if (r == 0) Box(Modifier.align(Alignment.TopEnd).offset(x = 20.dp, y = (-6).dp).size(22.dp).clickable { colMenu = c }, contentAlignment = Alignment.Center) { Text("▾", color = p.secondaryText, style = MaterialTheme.typography.labelSmall) }
                                 if (r == 0) DropdownMenu(colMenu == c, { colMenu = null }) {
                                     DropdownMenuItem({ Text("Sort A to Z (small to large)") }, { colMenu = null; commit(sortGrid(grid, c, false)) })
                                     DropdownMenuItem({ Text("Sort Z to A (large to small)") }, { colMenu = null; commit(sortGrid(grid, c, true)) })
