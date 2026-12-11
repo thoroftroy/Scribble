@@ -1,10 +1,13 @@
 # Scribble changelog
 
+## v0.12.3
+
+- Double-tap a word in any text box to select it, like everywhere else on the phone. Before, a double tap only moved the cursor
+
 ## v0.12.2
 
 - **Spaces work in tables.** Typing a space in a table cell did nothing: the cell was saved and tidied after every key, which removed the space before the next word arrived. Cells now keep exactly what you type
 - **Table cells wrap.** Long text in a cell now wraps onto more lines and the row grows to fit, instead of scrolling out of sight in one line. Each column is as wide as its text needs, up to a limit, so short columns stay narrow
-- Double-tap a word in any text box to select it, like everywhere else on the phone. Before, a double tap only moved the cursor
 
 ## v0.12.1
 
