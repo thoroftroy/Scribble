@@ -1,5 +1,15 @@
 # Scribble changelog
 
+## v0.13.0
+
+- **Open a folder from your computer.** Tap "Open a folder from your computer", find it (type part of its name, or browse), and open it. Every folder and file inside shows as a tree, like an Obsidian vault, and you edit the real files. What you write is on the computer a moment later, and what changes there shows here by itself, even in the note you have open. Needs Ripple 0.10.0 on this phone and Ripple 0.1.34 on the computer; if the computer's is older, Scribble offers to update it
+- **Works away from the computer too.** The folder is kept on the phone, so you can read and write with no connection. It catches up when the computer is back. If the same file changed on both sides, the edits are put together, and if they touch the same lines both versions are kept
+- The tree shows every file, not only notes: code and other text files open in the editor, pictures and PDFs open in their app
+- The bar at the top says which folder is open and whether it is in sync. Tap it to switch
+- The last words typed are saved at once when you leave a note, instead of being lost if you were very quick
+- A file keeps its exact name when you only edit its text
+- Switching folders no longer keeps the old folder's open and closed state
+
 ## v0.12.3
 
 - Double-tap a word in any text box to select it, like everywhere else on the phone. Before, a double tap only moved the cursor

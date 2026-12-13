@@ -71,7 +71,7 @@ interface Fs {
 private val SKIP = setOf(".scribble", ".obsidian", ".trash", ".git")
 val NOTE_EXT = setOf("md", "markdown", "txt")
 
-class FileFs(private val root: File, override val label: String, private val skip: Set<String> = SKIP) : Fs {
+class FileFs(val root: File, override val label: String, private val skip: Set<String> = SKIP) : Fs {
     init { root.mkdirs() }
     override fun walk(): List<Pair<String, Long>> = root.walkTopDown().onEnter { it == root || it.name !in skip }.filter { it.isFile }
         .map { it.relativeTo(root).path to it.lastModified() }.toList()
@@ -126,6 +126,16 @@ class SafFs(private val context: Context, tree: Uri) : Fs {
 class NoteStore(private val context: Context) {
     val prefs = context.getSharedPreferences("scribble", Context.MODE_PRIVATE)
     var fs: Fs = openFs(); private set
+    /** The text of each file as the app last saw it, to notice a change made on the computer before writing over it. */
+    private val seen = HashMap<String, String>()
+    private val cache = HashMap<String, Triple<Long, Long, String>>()   // path -> time, size, text: only changed files are read again
+    /** Called after anything in the folder was written, so Ripple can send it to the computer at once. */
+    @Volatile var onWrite: () -> Unit = {}
+    @Volatile var renamedAt = 0L; private set
+    /** Files in the vault that aren't notes (pictures, PDFs, code), shown in the folder tree. */
+    @Volatile var otherFiles: List<String> = emptyList(); private set
+    /** The vault's real folder, when it is read directly. */
+    val root: File? get() = (fs as? FileFs)?.root
     private var index = JSONObject()   // id -> {path, pinned, color, created, trashed, strokes}
 
     private fun openFs(): Fs {
@@ -147,26 +157,28 @@ class NoteStore(private val context: Context) {
 
     val usesSharedFolder get() = prefs.getString("tree", null) != null || prefs.getString("path", null) != null
 
+    @Synchronized private fun reopen() { fs = openFs(); indexLoaded = false; seen.clear(); cache.clear(); otherFiles = emptyList() }
+
     fun useFolder(tree: Uri?) {
         val path = tree?.let { Documents.treeToPath(it) }
         prefs.edit().apply {
             if (tree == null) { remove("tree"); remove("path") } else { putString("tree", tree.toString()); if (path != null) putString("path", path) else remove("path") }
         }.apply()
-        fs = openFs(); indexLoaded = false
+        reopen()
         if (tree != null) rememberVault(Vault(fs.label, tree.toString(), path.orEmpty()))
     }
 
     /** Opens the whole phone's storage as one vault (needs all files access). */
     fun useWholePhone() {
         prefs.edit().remove("tree").putString("path", android.os.Environment.getExternalStorageDirectory().path).apply()
-        fs = openFs(); indexLoaded = false
+        reopen()
         rememberVault(Vault("Whole phone", "", android.os.Environment.getExternalStorageDirectory().path))
     }
 
     /** Opens one folder by its path as a vault (needs all files access). */
     fun useFolderPath(f: File) {
         prefs.edit().remove("tree").putString("path", f.path).apply()
-        fs = openFs(); indexLoaded = false
+        reopen()
         rememberVault(Vault(f.name, "", f.path))
     }
 
@@ -209,23 +221,34 @@ class NoteStore(private val context: Context) {
         return dir + safe + "." + (if (n.sketch) "png" else n.ext)
     }
 
+    private fun body(path: String, time: Long): String {
+        val size = root?.let { File(it, path).length() } ?: -1L
+        cache[path]?.let { if (size >= 0 && it.first == time && it.second == size) return it.third }
+        return (fs.read(path)?.toString(Charsets.UTF_8)?.removePrefix("\uFEFF") ?: "").also { cache[path] = Triple(time, size, it) }
+    }
+
+    /** The app now shows this version of the note, so saving over it is fine. */
+    @Synchronized fun shown(n: Note) { index.optJSONObject(n.id)?.optString("path")?.let { seen[it] = n.body } }
+
     @Synchronized fun all(): List<Note> {
         migrateOldStore()
         loadIndex()
         val byPath = HashMap<String, String>()
         index.keys().forEach { id -> index.optJSONObject(id)?.optString("path")?.let { byPath[it] = id } }
         val notes = mutableListOf<Note>()
-        val seen = HashSet<String>()
+        val ids = HashSet<String>()
+        val others = ArrayList<String>()
+        val whole = root == android.os.Environment.getExternalStorageDirectory()
         fs.walk().forEach { (path, mtime) ->
             val ext = path.substringAfterLast('.', "").lowercase()
-            if (ext !in NOTE_EXT && ext != "png") return@forEach
-            if (ext == "png" && byPath[path] == null && !path.contains("Sketches", true)) return@forEach  // only sketches Scribble made
+            // Only sketches Scribble made are sketches; other pictures and files are listed by name.
+            if (ext !in NOTE_EXT && (ext != "png" || byPath[path] == null && !path.contains("Sketches", true))) { if (!whole && !path.substringAfterLast('/').startsWith(".")) others += path; return@forEach }
             val id = byPath[path] ?: UUID.randomUUID().toString().also { index.put(it, JSONObject().put("path", path).put("created", mtime)) }
-            seen += id
+            ids += id
             val meta = index.getJSONObject(id)
             val folder = path.substringBeforeLast('/', "")
             val name = path.substringAfterLast('/').substringBeforeLast('.')
-            val body = if (ext == "png") "" else fs.read(path)?.toString(Charsets.UTF_8)?.removePrefix("﻿") ?: ""
+            val body = if (ext == "png") "" else body(path, mtime)
             notes += Note(id, name, body, folder, meta.optBoolean("pinned"), meta.optInt("color"), ext == "png", meta.optString("strokes"),
                 meta.optLong("created", mtime), mtime, 0L, if (ext == "png") "md" else ext)
         }
@@ -238,7 +261,8 @@ class NoteStore(private val context: Context) {
             notes += Note(id, t.optString("title"), fs.read(".scribble/trash/$id")?.toString(Charsets.UTF_8) ?: "", t.optString("folder"), color = t.optInt("color"), trashed = t.getLong("at"), ext = t.optString("ext", "md"))
         }
         index.put("_trash", trash)
-        index.keys().asSequence().toList().filter { it != "_trash" && it !in seen }.forEach { index.remove(it) }
+        index.keys().asSequence().toList().filter { it != "_trash" && it !in ids }.forEach { index.remove(it) }
+        otherFiles = others.sortedBy { it.lowercase() }; indexLoaded = true
         runCatching { saveIndex() }
         return notes
     }
@@ -249,13 +273,31 @@ class NoteStore(private val context: Context) {
         loadIndexIfNeeded()
         val meta = index.optJSONObject(n.id) ?: JSONObject().put("created", n.created)
         val old = meta.optString("path", "")
-        var path = pathOf(n)
+        // A file whose name and folder you didn't change keeps its exact name, even one Scribble wouldn't pick itself.
+        val same = old.isNotEmpty() && old.substringBeforeLast('/', "") == n.folder && old.substringAfterLast('/').substringBeforeLast('.') == n.title
+        var path = if (same) old else pathOf(n)
         if (path != old && fs.exists(path)) { var i = 2; val base = path.substringBeforeLast('.'); val e = path.substringAfterLast('.'); while (fs.exists("$base $i.$e")) i++; path = "$base $i.$e" }
-        if (n.sketch) fs.read(".scribble/sketch-${n.id}.png")?.let { fs.write(path, it) } else fs.write(path, n.body.toByteArray())
-        if (old.isNotEmpty() && old != path) fs.delete(old)
+        if (n.sketch) fs.read(".scribble/sketch-${n.id}.png")?.let { fs.write(path, it) } else {
+            // The computer changed this file since it was shown here: put both edits together, or keep the other version beside it.
+            val disk = if (old.isNotEmpty() && seen.containsKey(old)) fs.read(old)?.toString(Charsets.UTF_8)?.removePrefix("\uFEFF") else null
+            var text = n.body
+            if (disk != null && disk != seen[old] && disk != n.body) {
+                val merged = mergeEdits(seen.getValue(old), n.body, disk)
+                if (merged != null) text = merged else fs.write(otherName(old), disk.toByteArray())
+            }
+            fs.write(path, text.toByteArray()); if (old != path) seen.remove(old); seen[path] = n.body
+        }
+        if (old.isNotEmpty() && old != path) { fs.delete(old); renamedAt = System.currentTimeMillis() }
         meta.put("path", path).put("pinned", n.pinned).put("color", n.color).put("strokes", n.strokes)
-        index.put(n.id, meta); saveIndex()
+        index.put(n.id, meta); saveIndex(); onWrite()
     }
+
+    private fun otherName(path: String): String {
+        val at = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH.mm.ss"))
+        return path.substringBeforeLast('.') + " (other version $at)." + path.substringAfterLast('.')
+    }
+    /** Keeps a version from the computer that clashes with what is being typed here. */
+    @Synchronized fun keepOther(n: Note, text: String) { val p = index.optJSONObject(n.id)?.optString("path") ?: return; fs.write(otherName(p), text.toByteArray()); onWrite() }
 
     private var indexLoaded = false
     private fun loadIndexIfNeeded() { if (!indexLoaded) { loadIndex(); indexLoaded = true } }
@@ -268,7 +310,7 @@ class NoteStore(private val context: Context) {
         index.remove(n.id)
         val trash = index.optJSONObject("_trash") ?: JSONObject()
         trash.put(n.id, JSONObject().put("title", n.title).put("folder", n.folder).put("at", n.trashed).put("color", n.color).put("ext", n.ext))
-        index.put("_trash", trash); saveIndex()
+        index.put("_trash", trash); saveIndex(); onWrite()
     }
 
     @Synchronized fun restore(n: Note) {
@@ -281,7 +323,7 @@ class NoteStore(private val context: Context) {
         loadIndexIfNeeded()
         if (note.trashed > 0) { index.optJSONObject("_trash")?.remove(note.id); fs.delete(".scribble/trash/${note.id}") }
         else { index.optJSONObject(note.id)?.optString("path")?.let { fs.delete(it) }; index.remove(note.id) }
-        saveIndex()
+        saveIndex(); onWrite()
     }
 
     /** Working copy of a sketch's picture, before it's saved under its name. */
@@ -290,7 +332,10 @@ class NoteStore(private val context: Context) {
     fun sketchBitmap(note: Note): ByteArray? = fs.read(".scribble/sketch-${note.id}.png")
 
     fun folders(): List<String> = runCatching { fs.dirs().filter { d -> d.split('/').none { it in SKIP } }.sorted() }.getOrDefault(emptyList())
-    fun saveFolders(list: List<String>) = list.forEach { runCatching { fs.mkdir(it) } }
+    fun saveFolders(list: List<String>) = list.forEach { runCatching { fs.mkdir(it) } }.also { onWrite() }
+
+    /** Removes a folder once nothing is left in it. */
+    @Synchronized fun removeFolder(path: String) { root?.let { File(it, path).delete() }; onWrite() }
 
     /** Notes from older versions (JSON in files/notes) become Markdown files once. */
     private fun migrateOldStore() {
@@ -361,6 +406,10 @@ fun continueList(old: String, new: String, cursor: Int): Pair<String, Int>? {
 /** Text documents anywhere on the phone (needs all-files access to edit them in place). */
 object Documents {
     val EXT = setOf("md", "markdown", "txt", "text", "org", "csv", "log", "json", "xml", "yaml", "yml", "ini", "conf", "srt", "tex", "rst", "adoc")
+    /** Also opened as text when they are in a vault. */
+    val CODE = setOf("toml", "rs", "kt", "kts", "py", "js", "ts", "css", "html", "sh", "c", "h", "cpp", "java", "go", "gd", "lua", "ron", "wgsl", "glsl")
+    /** What each opened file held when it was last read or saved here. */
+    private val seen = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     data class Doc(val path: String, val name: String, val folder: String, val size: Long, val modified: Long)
 
@@ -392,6 +441,7 @@ object Documents {
         val f = File(path)
         if (!f.isFile || f.length() > 4 * 1024 * 1024) return null
         val text = runCatching { f.readText() }.getOrNull()?.removePrefix("\uFEFF") ?: return null
+        seen[path] = text
         return Note(id = "ext:" + path, title = f.nameWithoutExtension, body = text, folder = f.parentFile?.name ?: "", created = f.lastModified(), updated = f.lastModified(),
             ext = f.extension.ifBlank { "txt" }, external = path)
     }
@@ -399,13 +449,22 @@ object Documents {
     /** Saves an opened document back to its file; renames it if the title changed. Returns the (possibly new) path. */
     fun save(n: Note): String {
         var f = File(n.external)
+        // Changed on the computer since it was opened here: put both edits together, or keep the other version beside it.
+        val disk = runCatching { f.readText().removePrefix("\uFEFF") }.getOrNull(); val was = seen[n.external]
+        var text = n.body
+        if (disk != null && was != null && disk != was && disk != n.body) {
+            val merged = mergeEdits(was, n.body, disk)
+            if (merged != null) text = merged
+            else File(f.parentFile, f.nameWithoutExtension + " (other version " + java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH.mm.ss")) + ")." + f.extension).writeText(disk)
+        }
         val wanted = n.title.replace(Regex("[\\\\/:*?\"<>|]"), " ").trim()
         if (wanted.isNotEmpty() && wanted != f.nameWithoutExtension) {
             val t = File(f.parentFile, wanted + "." + n.ext)
             if (!t.exists() && f.renameTo(t)) f = t
         }
         val tmp = File(f.path + ".scribble-tmp")
-        tmp.writeText(n.body); if (!tmp.renameTo(f)) { f.writeText(n.body); tmp.delete() }
+        tmp.writeText(text); if (!tmp.renameTo(f)) { f.writeText(text); tmp.delete() }
+        seen[f.path] = n.body; seen[n.external] = n.body
         return f.path
     }
 
