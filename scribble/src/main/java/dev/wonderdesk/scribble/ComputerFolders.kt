@@ -69,6 +69,10 @@ object ComputerFolders {
     fun find(c: Context, fp: String, query: String): List<String> = JSONArray(call(c, "folder_find", "fp" to fp, "query" to query).getString("dirs")).let { a -> (0 until a.length()).map { a.getString(it) } }
     fun sync(c: Context, path: String) { call(c, "folder_sync", "path" to path) }
 
+    /** A single note Ripple shares with a computer: what to tell the person, and whether it is waiting to go out. Null for any other file. */
+    data class NoteState(val text: String, val waiting: Boolean)
+    fun note(c: Context, path: String): NoteState? = runCatching { call(c, "note_status", "path" to path) }.getOrNull()?.let { b -> b.getString("text")?.let { NoteState(it, b.getBoolean("waiting")) } }
+
     /** True for a folder Ripple keeps in step with a computer. */
     fun isSynced(path: String?) = path?.contains("/Ripple Folders/") == true
 }

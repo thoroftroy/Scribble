@@ -120,6 +120,32 @@ fun ScribbleApp() {
     val computerFolders by rememberComputerFolders { refreshes.trySend(Unit) }
     val synced = computerFolders.folders.firstOrNull { it.local == store.root?.path }
     val onScreen = rememberIsResumed()
+    // Notes shared through Ripple one by one (not a whole folder): sent after each pause in typing, also under a new name.
+    val noteSends = remember { kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.CONFLATED) }
+    var noteState by remember { mutableStateOf<ComputerFolders.NoteState?>(null) }
+    val openFile = openId?.let { id -> externals.find { it.id == id }?.external }
+    LaunchedEffect(Unit) {
+        val moves = java.util.concurrent.ConcurrentLinkedQueue<Pair<String, String>>()
+        fun tellMoves() { while (true) { val m = moves.peek() ?: return; ComputerFolders.call(context, "note_moved", "path" to m.first, "to" to m.second); moves.remove(m) } }
+        if (ComputerFolders.installed(context)) Documents.onMoved = { a, b -> moves.add(a to b); runCatching { tellMoves() } }
+        for (opened in noteSends) {
+            while (System.currentTimeMillis() - Documents.renamedAt < 2500) delay(300)
+            withContext(Dispatchers.IO) { runCatching { tellMoves() }; runCatching { ComputerFolders.call(context, "note_sync", "path" to Documents.where(opened)) } }
+        }
+    }
+    // How the open note is doing, kept up to date while it is on screen.
+    LaunchedEffect(openFile, onScreen) {
+        if (openFile == null) { noteState = null; return@LaunchedEffect }
+        if (!onScreen || !ComputerFolders.installed(context)) return@LaunchedEffect
+        var first = true
+        while (true) {
+            noteState = withContext(Dispatchers.IO) { ComputerFolders.note(context, Documents.where(openFile)) }
+            if (noteState == null && !first) break   // an ordinary file
+            if (first && noteState != null) noteSends.trySend(openFile)
+            first = false
+            delay(3000)
+        }
+    }
     LaunchedEffect(Unit) { store.onWrite = { if (ComputerFolders.isSynced(store.root?.path)) sends.trySend(Unit) } }
     // Something was written here: Ripple sends it to the computer straight away. Away from the computer it goes out later.
     LaunchedEffect(Unit) { for (x in sends) { val dir = store.root?.path ?: continue
@@ -144,15 +170,15 @@ fun ScribbleApp() {
         fresh.filter { it.id !in now && settled(it.id) }.forEach { f -> notes.add(f); withContext(Dispatchers.IO) { store.shown(f) } }
         folders = dirs; others = store.otherFiles
         for (i in externals.indices) { val e = externals[i]; if (e.id in quiet || !settled(e.id)) continue
-            val f = withContext(Dispatchers.IO) { if (File(e.external).lastModified() != e.updated) Documents.open(e.external) else null } ?: continue
-            if (settled(e.id) && f.body != e.body && i < externals.size) externals[i] = f }
+            val f = withContext(Dispatchers.IO) { val at = Documents.where(e.external); if (File(at).lastModified() != e.updated) Documents.read(at)?.let { t -> e.copy(body = t, updated = File(at).lastModified()) } else null } ?: continue
+            if (settled(e.id) && f.body != e.body && i < externals.size && externals[i].id == e.id) { Documents.shown(Documents.where(e.external), f.body); externals[i] = f } }
     } }
     fun upsert(n: Note) {
         if (n.external.isNotEmpty()) {
             // A document from elsewhere on the phone: save straight back to its own file.
             val i = externals.indexOfFirst { it.id == n.id }
             if (i >= 0) externals[i] = n else externals.add(n)
-            save(n) { Documents.save(n); store.root?.let { if (n.external.startsWith(it.path + "/")) store.onWrite() } }
+            save(n) { Documents.save(n); store.root?.let { if (n.external.startsWith(it.path + "/")) store.onWrite() }; if (noteState != null) noteSends.trySend(n.external) }
             return
         }
         val i = notes.indexOfFirst { it.id == n.id }
@@ -276,7 +302,8 @@ fun ScribbleApp() {
         }, onDelete = {
             if (open.external.isNotEmpty()) { toast.value("This file lives in ${java.io.File(open.external).parentFile?.name}. Delete it in Wayfinder."); openId = null }
             else { upsert(open.copy(trashed = System.currentTimeMillis())); openId = null }
-        }, onClash = { n, text -> scope.launch(saver) { store.keepOther(n, text) } }, onSynced = synced?.let { if (it.ok) "In sync with ${it.computer}" else it.status }, onNewFolder = { f -> folders = (folders + f).distinct(); store.saveFolders(folders) })
+        }, onClash = { n, text -> scope.launch(saver) { store.keepOther(n, text) } }, onSynced = noteState?.text ?: synced?.takeIf { open.external.isEmpty() || open.external.startsWith(it.local + "/") }?.let { if (it.ok) "In sync with ${it.computer}" else it.status },
+            syncWaiting = noteState?.waiting ?: (synced != null && !synced.ok && !synced.busy), onNewFolder = { f -> folders = (folders + f).distinct(); store.saveFolders(folders) })
         return
     }
     var newFolder by remember { mutableStateOf(false) }
@@ -658,7 +685,7 @@ fun countWords(t: String): Int {
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, onOpenLink: (String) -> Unit, onChange: (Note) -> Unit, onClose: () -> Unit, onDelete: () -> Unit, onClash: (Note, String) -> Unit = { _, _ -> }, onSynced: String? = null, onNewFolder: (String) -> Unit) {
+private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, onOpenLink: (String) -> Unit, onChange: (Note) -> Unit, onClose: () -> Unit, onDelete: () -> Unit, onClash: (Note, String) -> Unit = { _, _ -> }, onSynced: String? = null, syncWaiting: Boolean = false, onNewFolder: (String) -> Unit) {
     val context = LocalContext.current
     var title by remember(note.id) { mutableStateOf(note.title) }
     var body by remember(note.id) { mutableStateOf(TextFieldValue(note.body)) }
@@ -802,8 +829,7 @@ private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, 
         Column(Modifier.fillMaxSize().background(bg.copy(alpha = .8f))) {
             Column(Modifier.weight(1f).verticalScroll(bodyScroll).padding(horizontal = 20.dp, vertical = 12.dp)) {
                 // A Ripple notepad is a file on this phone that Ripple keeps in step with a computer: say so where it can't be missed.
-                if (note.external.contains("/Ripple Notes/")) OnComputerBadge(Modifier.padding(bottom = 8.dp), "Shared with your computer through Ripple")
-                else if (onSynced != null) OnComputerBadge(Modifier.padding(bottom = 8.dp), onSynced)
+                if (onSynced != null) OnComputerBadge(Modifier.padding(bottom = 8.dp), onSynced, syncWaiting)
                 BasicTextField(title, { title = it.take(200).replace("\n", "") }, Modifier.fillMaxWidth().focusRequester(titleFocus),
                     textStyle = MaterialTheme.typography.headlineSmall.copy(color = p.text, fontWeight = FontWeight.SemiBold),
                     cursorBrush = SolidColor(p.accent), keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),

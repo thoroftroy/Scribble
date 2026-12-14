@@ -1,5 +1,11 @@
 # Scribble changelog
 
+## v0.13.2
+
+- **A note shared with your computer says how it is doing.** Offline, or with the computer out of reach, the label turns amber and explains that the note is saved on this phone and will be sent. Once it has gone over it says it is saved on the computer too. Needs Ripple 0.10.2
+- Such notes are sent after each pause in typing, and at once when the connection is back
+- Fixed: changing the title of a file opened from outside Scribble and then typing on could bring back a second file under the old name. For a note shared through Ripple, the new title now reaches the computer as well
+
 ## v0.13.1
 
 - Fixed: opening a file from your computer while Scribble was already running brought Scribble to the front and then nothing opened. The file was still being read when Scribble dropped the request

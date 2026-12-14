@@ -408,6 +408,13 @@ object Documents {
     val EXT = setOf("md", "markdown", "txt", "text", "org", "csv", "log", "json", "xml", "yaml", "yml", "ini", "conf", "srt", "tex", "rst", "adoc")
     /** Also opened as text when they are in a vault. */
     val CODE = setOf("toml", "rs", "kt", "kts", "py", "js", "ts", "css", "html", "sh", "c", "h", "cpp", "java", "go", "gd", "lua", "ron", "wgsl", "glsl")
+    /** Where a file opened here is now. Changing its title renames it, while the open note keeps the name it was opened under. */
+    private val now = java.util.concurrent.ConcurrentHashMap<String, String>()
+    fun where(path: String): String = now[path] ?: path
+    @Volatile var renamedAt = 0L
+    /** Told about each rename, so Ripple keeps following a note it shares with a computer. */
+    @Volatile var onMoved: (from: String, to: String) -> Unit = { _, _ -> }
+
     /** What each opened file held when it was last read or saved here. */
     private val seen = java.util.concurrent.ConcurrentHashMap<String, String>()
 
@@ -437,7 +444,12 @@ object Documents {
         return out.sortedByDescending { it.modified }
     }
 
+    fun shown(path: String, text: String) { seen[path] = text }
+    /** The file's text as it is now. Call [shown] once the open note has taken it over, so later edits are compared with it. */
+    fun read(path: String): String? = runCatching { File(path).readText() }.getOrNull()?.removePrefix("\uFEFF")
+
     fun open(path: String): Note? {
+        now.remove(path)
         val f = File(path)
         if (!f.isFile || f.length() > 4 * 1024 * 1024) return null
         val text = runCatching { f.readText() }.getOrNull()?.removePrefix("\uFEFF") ?: return null
@@ -448,9 +460,9 @@ object Documents {
 
     /** Saves an opened document back to its file; renames it if the title changed. Returns the (possibly new) path. */
     fun save(n: Note): String {
-        var f = File(n.external)
+        var f = File(where(n.external))
         // Changed on the computer since it was opened here: put both edits together, or keep the other version beside it.
-        val disk = runCatching { f.readText().removePrefix("\uFEFF") }.getOrNull(); val was = seen[n.external]
+        val disk = runCatching { f.readText().removePrefix("\uFEFF") }.getOrNull(); val was = seen[f.path]
         var text = n.body
         if (disk != null && was != null && disk != was && disk != n.body) {
             val merged = mergeEdits(was, n.body, disk)
@@ -460,11 +472,12 @@ object Documents {
         val wanted = n.title.replace(Regex("[\\\\/:*?\"<>|]"), " ").trim()
         if (wanted.isNotEmpty() && wanted != f.nameWithoutExtension) {
             val t = File(f.parentFile, wanted + "." + n.ext)
-            if (!t.exists() && f.renameTo(t)) f = t
+            val from = f.path
+            if (!t.exists() && f.renameTo(t)) { f = t; now[n.external] = t.path; renamedAt = System.currentTimeMillis(); onMoved(from, t.path) }
         }
         val tmp = File(f.path + ".scribble-tmp")
         tmp.writeText(text); if (!tmp.renameTo(f)) { f.writeText(text); tmp.delete() }
-        seen[f.path] = n.body; seen[n.external] = n.body
+        seen[f.path] = n.body
         return f.path
     }
 

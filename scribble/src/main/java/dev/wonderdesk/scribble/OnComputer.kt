@@ -29,16 +29,19 @@ fun isOnComputer(uri: Uri?): Boolean = uri?.authority?.startsWith("dev.wonderdes
 /** The colour every Wonderdesk app uses to say "this is on your computer". */
 val OnComputerColor = Color(0xFF1C7C8C)
 
+/** The same pill while the computer can't be reached: the words are safe on this phone, but not there yet. */
+val WaitingColor = Color(0xFF9A5B00)
+
 /**
  * A bright pill that says plainly the thing on screen is on a computer, not saved on this phone.
  * [text] defaults to the usual wording; pass the computer's name when it is known.
  */
 @Composable
-fun OnComputerBadge(modifier: Modifier = Modifier, text: String = "On your computer, not on this phone") {
-    Row(modifier.clip(RoundedCornerShape(50)).background(OnComputerColor).padding(horizontal = 10.dp, vertical = 4.dp),
+fun OnComputerBadge(modifier: Modifier = Modifier, text: String = "On your computer, not on this phone", waiting: Boolean = false) {
+    Row(modifier.clip(RoundedCornerShape(if (waiting) 14.dp else 50.dp)).background(if (waiting) WaitingColor else OnComputerColor).padding(horizontal = 10.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         ComputerGlyph(Modifier.size(14.dp), Color.White)
-        Text(text, color = Color.White, style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(text, color = Color.White, style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold), maxLines = if (waiting) 4 else 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
