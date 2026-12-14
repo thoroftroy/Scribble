@@ -64,6 +64,7 @@ import androidx.core.content.FileProvider
 import dev.wonderdesk.shared.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -193,6 +194,10 @@ fun ScribbleApp() {
         val intent = incoming ?: act.intent
         act.intent = Intent()
         MainActivity.pendingIntent.value = null
+        // Not in this effect: taking the request changes [incoming], which restarts the effect and would stop a file that is still
+        // being read from a computer, so Scribble came to the front and then never opened it.
+        scope.launch {
+        if (intent?.data != null || intent?.hasExtra("path") == true) { picking = false; updating = null }
         intent?.getStringExtra("open")?.let { id -> if (notes.any { it.id == id }) openId = id }
         if (intent?.getBooleanExtra("new", false) == true) newNote()
         // Ripple opened a computer's folder.
@@ -215,6 +220,8 @@ fun ScribbleApp() {
                     val slow = scope.launch { delay(1000); android.widget.Toast.makeText(context, "Opening the file from your computer…", android.widget.Toast.LENGTH_SHORT).show() }
                     val r = withContext(Dispatchers.IO) { runCatching { readText(context, uri) } }
                     slow.cancel()
+                    // The notes may have been reloading meanwhile (another folder opened): wait, or the new note would be cleared away.
+                    snapshotFlow { loaded }.first { it }
                     r.onSuccess { (t, name) ->
                         newNote(t, name)
                         // A file from a computer arrives as a copy: make clear that editing it here doesn't change the computer's file.
@@ -226,6 +233,7 @@ fun ScribbleApp() {
                     }
                 }
             }
+        }
         }
     }
     val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->

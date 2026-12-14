@@ -1,5 +1,10 @@
 # Scribble changelog
 
+## v0.13.1
+
+- Fixed: opening a file from your computer while Scribble was already running brought Scribble to the front and then nothing opened. The file was still being read when Scribble dropped the request
+- The same fix applies to any file opened from another app that takes a moment to read
+
 ## v0.13.0
 
 - **Open a folder from your computer.** Tap "Open a folder from your computer", find it (type part of its name, or browse), and open it. Every folder and file inside shows as a tree, like an Obsidian vault, and you edit the real files. What you write is on the computer a moment later, and what changes there shows here by itself, even in the note you have open. Needs Ripple 0.10.0 on this phone and Ripple 0.1.34 on the computer; if the computer's is older, Scribble offers to update it
