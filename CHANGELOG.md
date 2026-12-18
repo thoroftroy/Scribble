@@ -1,5 +1,9 @@
 # Scribble changelog
 
+## v0.13.3
+
+- **Swiping a row works every time.** A second swipe on the same row could repeat the first action instead of the one shown, and a row brought back after swiping it away could stay hidden. A shorter swipe is enough now, and a quick swipe is no longer taken for a tap
+
 ## v0.13.2
 
 - **A note shared with your computer says how it is doing.** Offline, or with the computer out of reach, the label turns amber and explains that the note is saved on this phone and will be sent. Once it has gone over it says it is saved on the computer too. Needs Ripple 0.10.2
