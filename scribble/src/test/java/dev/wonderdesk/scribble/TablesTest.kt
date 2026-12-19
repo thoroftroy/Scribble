@@ -45,6 +45,17 @@ class TablesTest {
         assertEquals(listOf("n", "v"), sortGrid(g, 1, true).rows[0])
     }
 
+    @Test fun sortsMessyNumbersAndNumberedText() {
+        fun order(vararg v: String, desc: Boolean = false): List<String> {
+            val g = parseGrid("| v |\n| --- |\n" + v.joinToString("\n") { "| $it |" })
+            return sortGrid(g, 0, desc).rows.drop(1).map { it[0] }
+        }
+        assertEquals(listOf("9", "10", "\$100", "1,000"), order("10", "1,000", "9", "\$100"))
+        assertEquals(listOf("9 kg", "10 kg", "100 kg"), order("100 kg", "9 kg", "10 kg"))
+        assertEquals(listOf("item 2", "item 9", "item 10"), order("item 10", "item 2", "item 9"))
+        assertEquals(listOf("5%", "12%", ""), order("12%", "", "5%"))
+    }
+
     @Test fun movingRowsAndColumns() {
         assertEquals(listOf(2, 1, 3), listOf(1, 2, 3).moved(1, 0))
         assertEquals(listOf(1, 2, 3), listOf(1, 2, 3).moved(0, 5))

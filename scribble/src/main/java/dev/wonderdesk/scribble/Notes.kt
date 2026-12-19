@@ -2,6 +2,7 @@ package dev.wonderdesk.scribble
 
 import android.content.Context
 import android.net.Uri
+import dev.wonderdesk.shared.displayName
 import androidx.documentfile.provider.DocumentFile
 import org.json.JSONArray
 import org.json.JSONObject
@@ -444,9 +445,25 @@ object Documents {
         return out.sortedByDescending { it.modified }
     }
 
+    /** A file on a computer is opened where it is: it has no path on this phone, only a link that Ripple reads and writes through. */
+    fun isLink(path: String) = path.startsWith("content://")
+    @Volatile var app: Context? = null
+    private fun decode(data: ByteArray): String = runCatching {
+        Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT).decode(java.nio.ByteBuffer.wrap(data)).toString()
+    }.getOrElse { String(data, Charsets.ISO_8859_1) }.removePrefix("\uFEFF")
+    private fun readLink(path: String): String? = runCatching { app!!.contentResolver.openInputStream(Uri.parse(path))!!.use { decode(it.readBytes()) } }.getOrNull()
+    fun openLink(c: Context, uri: Uri): Note {
+        app = c.applicationContext
+        val text = c.contentResolver.openInputStream(uri)!!.use { it.readBytes() }.also { if (it.size > 4 * 1024 * 1024) throw IllegalStateException("That file is larger than 4 MB") }.let(::decode)
+        val name = c.displayName(uri)
+        seen[uri.toString()] = text
+        return Note(id = "ext:$uri", title = name.substringBeforeLast('.'), body = text, folder = "", created = System.currentTimeMillis(), updated = System.currentTimeMillis(),
+            ext = name.substringAfterLast('.', "").ifBlank { "txt" }, external = uri.toString())
+    }
+
     fun shown(path: String, text: String) { seen[path] = text }
     /** The file's text as it is now. Call [shown] once the open note has taken it over, so later edits are compared with it. */
-    fun read(path: String): String? = runCatching { File(path).readText() }.getOrNull()?.removePrefix("\uFEFF")
+    fun read(path: String): String? = if (isLink(path)) readLink(path) else runCatching { File(path).readText() }.getOrNull()?.removePrefix("\uFEFF")
 
     fun open(path: String): Note? {
         now.remove(path)
@@ -460,6 +477,15 @@ object Documents {
 
     /** Saves an opened document back to its file; renames it if the title changed. Returns the (possibly new) path. */
     fun save(n: Note): String {
+        if (isLink(n.external)) {
+            // On the computer: if it changed there since it was opened, put both edits together; the file keeps its name.
+            val disk = readLink(n.external); val was = seen[n.external]
+            var text = n.body
+            if (disk != null && was != null && disk != was && disk != n.body) mergeEdits(was, n.body, disk)?.let { text = it }
+            app!!.contentResolver.openOutputStream(Uri.parse(n.external), "wt")!!.use { it.write(text.toByteArray()) }
+            seen[n.external] = n.body
+            return n.external
+        }
         var f = File(where(n.external))
         // Changed on the computer since it was opened here: put both edits together, or keep the other version beside it.
         val disk = runCatching { f.readText().removePrefix("\uFEFF") }.getOrNull(); val was = seen[f.path]

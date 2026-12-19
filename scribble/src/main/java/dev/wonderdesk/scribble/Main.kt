@@ -139,7 +139,7 @@ fun ScribbleApp() {
         if (!onScreen || !ComputerFolders.installed(context)) return@LaunchedEffect
         var first = true
         while (true) {
-            noteState = withContext(Dispatchers.IO) { ComputerFolders.note(context, Documents.where(openFile)) }
+            noteState = if (Documents.isLink(openFile)) null else withContext(Dispatchers.IO) { ComputerFolders.note(context, Documents.where(openFile)) }
             if (noteState == null && !first) break   // an ordinary file
             if (first && noteState != null) noteSends.trySend(openFile)
             first = false
@@ -170,7 +170,7 @@ fun ScribbleApp() {
         fresh.filter { it.id !in now && settled(it.id) }.forEach { f -> notes.add(f); withContext(Dispatchers.IO) { store.shown(f) } }
         folders = dirs; others = store.otherFiles
         for (i in externals.indices) { val e = externals[i]; if (e.id in quiet || !settled(e.id)) continue
-            val f = withContext(Dispatchers.IO) { val at = Documents.where(e.external); if (File(at).lastModified() != e.updated) Documents.read(at)?.let { t -> e.copy(body = t, updated = File(at).lastModified()) } else null } ?: continue
+            val f = withContext(Dispatchers.IO) { if (Documents.isLink(e.external)) return@withContext null; val at = Documents.where(e.external); if (File(at).lastModified() != e.updated) Documents.read(at)?.let { t -> e.copy(body = t, updated = File(at).lastModified()) } else null } ?: continue
             if (settled(e.id) && f.body != e.body && i < externals.size && externals[i].id == e.id) { Documents.shown(Documents.where(e.external), f.body); externals[i] = f } }
     } }
     fun upsert(n: Note) {
@@ -244,15 +244,15 @@ fun ScribbleApp() {
                 else {
                     // A file on a computer can take a few seconds (Ripple connects first): say so instead of looking stuck.
                     val slow = scope.launch { delay(1000); android.widget.Toast.makeText(context, "Opening the file from your computer…", android.widget.Toast.LENGTH_SHORT).show() }
-                    val r = withContext(Dispatchers.IO) { runCatching { readText(context, uri) } }
+                    val onComputer = isOnComputer(uri)
+                    // A file on the computer is edited there, not copied: no new note, and opening it again opens the same one.
+                    val r = withContext(Dispatchers.IO) { runCatching { if (onComputer) Documents.openLink(context, uri) to "" else readText(context, uri).let { (t, n) -> Note(body = t, title = n) to n } } }
                     slow.cancel()
                     // The notes may have been reloading meanwhile (another folder opened): wait, or the new note would be cleared away.
                     snapshotFlow { loaded }.first { it }
-                    r.onSuccess { (t, name) ->
-                        newNote(t, name)
-                        // A file from a computer arrives as a copy: make clear that editing it here doesn't change the computer's file.
-                        if (uri.authority?.startsWith("dev.wonderdesk.ripple") == true)
-                            android.widget.Toast.makeText(context, "Saved a copy of $name on this phone. The file on your computer stays as it was.", android.widget.Toast.LENGTH_LONG).show()
+                    r.onSuccess { (note, name) ->
+                        if (onComputer) { externals.removeAll { it.id == note.id }; externals.add(note); openId = note.id }
+                        else newNote(note.body, name)
                     }.onFailure {
                         val msg = "Couldn't open that file: " + (it.message ?: it.javaClass.simpleName)
                         android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
@@ -300,7 +300,7 @@ fun ScribbleApp() {
             if (open.external.isEmpty() && open.title.isBlank() && open.body.isBlank()) { notes.remove(open); scope.launch(Dispatchers.IO) { store.deleteForever(open) } }
             openId = linkTrail.removeLastOrNull()?.takeIf { id -> notes.any { it.id == id } || externals.any { it.id == id } }
         }, onDelete = {
-            if (open.external.isNotEmpty()) { toast.value("This file lives in ${java.io.File(open.external).parentFile?.name}. Delete it in Wayfinder."); openId = null }
+            if (open.external.isNotEmpty()) { toast.value(if (Documents.isLink(open.external)) "This file lives on your computer. Delete it in Wayfinder or Ripple." else "This file lives in ${java.io.File(open.external).parentFile?.name}. Delete it in Wayfinder."); openId = null }
             else { upsert(open.copy(trashed = System.currentTimeMillis())); openId = null }
         }, onClash = { n, text -> scope.launch(saver) { store.keepOther(n, text) } }, onSynced = noteState?.text ?: synced?.takeIf { open.external.isEmpty() || open.external.startsWith(it.local + "/") }?.let { if (it.ok) "In sync with ${it.computer}" else it.status },
             syncWaiting = noteState?.waiting ?: (synced != null && !synced.ok && !synced.busy), onNewFolder = { f -> folders = (folders + f).distinct(); store.saveFolders(folders) })

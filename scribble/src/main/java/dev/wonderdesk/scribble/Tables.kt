@@ -92,15 +92,47 @@ fun gridToMarkdown(g: Grid): String {
     return (listOf(row(g.rows.firstOrNull() ?: emptyList()), sep) + g.rows.drop(1).map { row(it) }).joinToString("\n")
 }
 
-/** Sorts the body rows by a column; numbers sort as numbers. */
+/** Reads a cell as a number when it is one: spaces, thousands commas, a currency sign or a % are allowed. */
+fun cellNumber(s: String): Double? {
+    val t = s.trim().replace(Regex("[\\s,\u00A0']"), "").trimStart('$', '€', '£', '¥').trimEnd('%')
+    return t.toDoubleOrNull()
+}
+
+/** Compares two texts the way people do: runs of digits count by their value, so 9 comes before 10 and "item 9" before "item 10". */
+fun naturalCompare(a: String, b: String): Int {
+    var i = 0; var j = 0
+    while (i < a.length && j < b.length) {
+        if (a[i].isDigit() && b[j].isDigit()) {
+            var ie = i; while (ie < a.length && a[ie].isDigit()) ie++
+            var je = j; while (je < b.length && b[je].isDigit()) je++
+            val x = a.substring(i, ie).trimStart('0'); val y = b.substring(j, je).trimStart('0')
+            val c = if (x.length != y.length) x.length.compareTo(y.length) else x.compareTo(y)
+            if (c != 0) return c
+            i = ie; j = je
+        } else {
+            val c = a[i].lowercaseChar().compareTo(b[j].lowercaseChar())
+            if (c != 0) return c
+            i++; j++
+        }
+    }
+    return (a.length - i).compareTo(b.length - j)
+}
+
+/** Sorts the body rows by a column; numbers sort as numbers (9 before 10), other text in natural order, empty cells last. */
 fun sortGrid(g: Grid, col: Int, descending: Boolean): Grid {
     val body = g.rows.drop(1)
     val cmp = Comparator<List<String>> { a, b ->
-        val x = a.getOrElse(col) { "" }; val y = b.getOrElse(col) { "" }
-        val xn = x.replace(",", "").toDoubleOrNull(); val yn = y.replace(",", "").toDoubleOrNull()
-        if (xn != null && yn != null) xn.compareTo(yn) else x.compareTo(y, ignoreCase = true)
+        val x = a.getOrElse(col) { "" }.trim(); val y = b.getOrElse(col) { "" }.trim()
+        val xn = cellNumber(x); val yn = cellNumber(y)
+        when {
+            xn != null && yn != null -> xn.compareTo(yn)
+            xn != null -> -1
+            yn != null -> 1
+            else -> naturalCompare(x, y)
+        }
     }
-    return g.copy(rows = listOf(g.rows[0]) + body.sortedWith(if (descending) cmp.reversed() else cmp))
+    val (empty, full) = body.partition { it.getOrElse(col) { "" }.isBlank() }
+    return g.copy(rows = listOf(g.rows[0]) + full.sortedWith(if (descending) cmp.reversed() else cmp) + empty)
 }
 
 fun <T> List<T>.moved(from: Int, to: Int): List<T> { if (from == to || from !in indices || to !in indices) return this; val m = toMutableList(); val x = m.removeAt(from); m.add(to, x); return m }

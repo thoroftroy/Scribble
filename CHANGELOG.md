@@ -1,5 +1,10 @@
 # Scribble changelog
 
+## v0.13.4
+
+- **A file from your computer opens where it is.** Opening a text file from Ripple or Wayfinder used to save a new copy on the phone every time, leaving copies of different versions on both devices. Now Scribble edits the file on the computer itself, saves straight back to it (merging with changes made there meanwhile) and opening it again opens the same note. Opening from Ripple's Files screen needs the matching Ripple update
+- **Sorting a table column handles real-world numbers.** 9 comes before 10 also for 1,000, $5, 12%, "9 kg" and "item 10"; empty cells go last
+
 ## v0.13.3
 
 - **Swiping a row works every time.** A second swipe on the same row could repeat the first action instead of the one shown, and a row brought back after swiping it away could stay hidden. A shorter swipe is enough now, and a quick swipe is no longer taken for a tap
