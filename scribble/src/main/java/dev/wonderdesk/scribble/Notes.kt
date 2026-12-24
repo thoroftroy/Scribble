@@ -452,11 +452,27 @@ object Documents {
         Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT).onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT).decode(java.nio.ByteBuffer.wrap(data)).toString()
     }.getOrElse { String(data, Charsets.ISO_8859_1) }.removePrefix("\uFEFF")
     private fun readLink(path: String): String? = runCatching { app!!.contentResolver.openInputStream(Uri.parse(path))!!.use { decode(it.readBytes()) } }.getOrNull()
+    /** Which version of a file on a computer is there now, to notice changes. Null when it can't be asked. */
+    fun linkVersion(c: Context, path: String): String? = runCatching {
+        val u = Uri.parse(path); if (u.authority != "dev.wonderdesk.ripple.link") return null
+        ComputerFolders.call(c, "stat", "fp" to u.pathSegments[1], "path" to u.getQueryParameter("path")!!).let { "${it.getLong("mtime")}/${it.getLong("size")}" }
+    }.getOrNull()
+    private fun otherName(name: String) = name.lastIndexOf('.').takeIf { it > 0 }.let { d -> name.take(d ?: name.length) + " (other version " + java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH.mm.ss")) + ")" + if (d != null) name.drop(d) else "" }
+    /** Writes [text] beside a file on a computer, under a name that says what it is. */
+    private fun putBeside(link: String, text: String) {
+        val u = Uri.parse(link); val path = u.getQueryParameter("path") ?: throw java.io.IOException("Both you and the computer changed this file")
+        val to = path.substringBeforeLast('/', "").let { if (it.isEmpty() && !path.startsWith("/")) "" else "$it/" } + otherName(path.substringAfterLast('/'))
+        val b = u.buildUpon().clearQuery(); u.queryParameterNames.filter { it != "path" && it != "v" && it != "name" }.forEach { b.appendQueryParameter(it, u.getQueryParameter(it)) }
+        app!!.contentResolver.openOutputStream(b.appendQueryParameter("path", to).appendQueryParameter("name", to.substringAfterLast('/')).build(), "wt")!!.use { it.write(text.toByteArray()) }
+    }
     fun openLink(c: Context, uri: Uri): Note {
         app = c.applicationContext
-        val text = c.contentResolver.openInputStream(uri)!!.use { it.readBytes() }.also { if (it.size > 4 * 1024 * 1024) throw IllegalStateException("That file is larger than 4 MB") }.let(::decode)
-        val name = c.displayName(uri)
-        seen[uri.toString()] = text
+        // Something typed here that never reached Ripple (it was closed, or the phone ran out) comes first; saving puts it together with the file.
+        val draft = Drafts.of(c, uri.toString())
+        val file = runCatching { c.contentResolver.openInputStream(uri)!!.use { it.readBytes() }.also { if (it.size > 4 * 1024 * 1024) throw IllegalStateException("That file is larger than 4 MB") }.let(::decode) }
+        val text = draft?.second ?: file.getOrThrow()
+        val name = runCatching { c.displayName(uri) }.getOrNull()?.ifBlank { null } ?: uri.getQueryParameter("name").orEmpty().ifBlank { "File" }
+        seen[uri.toString()] = draft?.first ?: text
         return Note(id = "ext:$uri", title = name.substringBeforeLast('.'), body = text, folder = "", created = System.currentTimeMillis(), updated = System.currentTimeMillis(),
             ext = name.substringAfterLast('.', "").ifBlank { "txt" }, external = uri.toString())
     }
@@ -475,16 +491,26 @@ object Documents {
             ext = f.extension.ifBlank { "txt" }, external = path)
     }
 
-    /** Saves an opened document back to its file; renames it if the title changed. Returns the (possibly new) path. */
+    /**
+     * Saves an opened document back to its file; renames it if the title changed. Returns the text the file has now, which is more than
+     * [n]'s when it was also changed elsewhere meanwhile. Throws when it couldn't be saved: the caller keeps the text and tries again.
+     */
     fun save(n: Note): String {
         if (isLink(n.external)) {
             // On the computer: if it changed there since it was opened, put both edits together; the file keeps its name.
-            val disk = readLink(n.external); val was = seen[n.external]
+            val c = app!!; val was = seen[n.external]
+            Drafts.keep(c, n.external, was ?: n.body, n.body)
+            val disk = readLink(n.external)
             var text = n.body
-            if (disk != null && was != null && disk != was && disk != n.body) mergeEdits(was, n.body, disk)?.let { text = it }
-            app!!.contentResolver.openOutputStream(Uri.parse(n.external), "wt")!!.use { it.write(text.toByteArray()) }
+            if (disk != null && was != null && disk != was && disk != n.body) {
+                val both = mergeEdits(was, n.body, disk)
+                if (both != null) text = both else putBeside(n.external, disk)
+            }
+            if (text != disk) c.contentResolver.openOutputStream(Uri.parse(n.external), "wt")!!.use { it.write(text.toByteArray()) }
+            // What the editor holds is what its next edits build on.
             seen[n.external] = n.body
-            return n.external
+            Drafts.done(c, n.external)
+            return text
         }
         var f = File(where(n.external))
         // Changed on the computer since it was opened here: put both edits together, or keep the other version beside it.
@@ -493,7 +519,7 @@ object Documents {
         if (disk != null && was != null && disk != was && disk != n.body) {
             val merged = mergeEdits(was, n.body, disk)
             if (merged != null) text = merged
-            else File(f.parentFile, f.nameWithoutExtension + " (other version " + java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH.mm.ss")) + ")." + f.extension).writeText(disk)
+            else File(f.parentFile, otherName(f.name)).writeText(disk)
         }
         val wanted = n.title.replace(Regex("[\\\\/:*?\"<>|]"), " ").trim()
         if (wanted.isNotEmpty() && wanted != f.nameWithoutExtension) {
@@ -504,7 +530,7 @@ object Documents {
         val tmp = File(f.path + ".scribble-tmp")
         tmp.writeText(text); if (!tmp.renameTo(f)) { f.writeText(text); tmp.delete() }
         seen[f.path] = n.body
-        return f.path
+        return text
     }
 
     /** content:// links from Wayfinder, the media store or "primary:" folder trees to a real path. */

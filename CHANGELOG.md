@@ -1,5 +1,16 @@
 # Scribble changelog
 
+## v0.14.0
+
+- **Folder panel**: the tree slides in from the left over a note or the list, with search. Hold a folder or note for more
+- **Tabs**: notes you open stay in a row at the top, also after a restart. There is a switch for them in Settings
+- **Files on a computer can't lose edits.** What you type is kept on the phone until it has arrived, a failed save is tried again and says so, and when both sides changed the same lines both versions are kept
+- **You always see where a file is and whether it is saved**, in a line at the top that stays put while you scroll. It also shows for text files opened out of a synced folder. The bar at the bottom says Saving or Saved
+- Changes made on the computer show up in the open file
+- **The page follows the cursor while you type**, also with the keyboard open and in notes with tables
+- Notes open where you left them, and the list keeps its place
+- Cards or list is remembered; opening a folder from the computer no longer changes it
+
 ## v0.13.4
 
 - **A file from your computer opens where it is.** Opening a text file from Ripple or Wayfinder used to save a new copy on the phone every time, leaving copies of different versions on both devices. Now Scribble edits the file on the computer itself, saves straight back to it (merging with changes made there meanwhile) and opening it again opens the same note. Opening from Ripple's Files screen needs the matching Ripple update

@@ -58,6 +58,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -100,7 +102,15 @@ fun ScribbleApp() {
     var sortRecent by rememberSaveable { mutableStateOf(context.prefs("scribble").getBoolean("sortRecent", true)) }
     var templates by remember { mutableStateOf(false) }
     var listMode by rememberSaveable { mutableStateOf(context.prefs("scribble").getBoolean("viewList", false)) }
-    var treeMode by rememberSaveable { mutableStateOf(context.prefs("scribble").getBoolean("viewTree", true)) }
+    // The folder tree is a panel that slides in over a note or the list; open notes are tabs.
+    var panel by rememberSaveable { mutableStateOf(false) }
+    val tabs = remember { OpenTabs(context) }
+    var useTabs by remember { mutableStateOf(context.prefs("scribble").getBoolean("tabs", true)) }
+    // Kept here, not in the list itself, so coming back from a note finds the list where it was.
+    val homeList = rememberTabTopList()
+    val homeGrid = androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState()
+    var listedFor by rememberSaveable { mutableStateOf("all|") }
+    LaunchedEffect(filter, query) { val k = "$filter|$query"; if (k != listedFor) { listedFor = k; homeList.scrollToItem(0); homeGrid.scrollToItem(0) } }
     val expanded = remember { mutableStateListOf<String>() }
     val treeSeeded = remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -110,10 +120,16 @@ fun ScribbleApp() {
     // Saves run one at a time, in order. A note being saved is not replaced by what a refresh read from its file just before.
     val saver = remember { Dispatchers.IO.limitedParallelism(1) }
     val edits = remember { HashMap<String, Int>() }
-    val pending = remember { HashMap<String, Int>() }
+    val pending = remember { androidx.compose.runtime.mutableStateMapOf<String, Int>() }
+    // Notes that couldn't be saved, and why. They are tried again until it works, and the note says so.
+    val unsaved = remember { androidx.compose.runtime.mutableStateMapOf<String, Pair<Note, String>>() }
     fun save(n: Note, block: () -> Unit) {
-        edits[n.id] = (edits[n.id] ?: 0) + 1; pending[n.id] = (pending[n.id] ?: 0) + 1
-        scope.launch { try { withContext(saver) { runCatching(block) } } finally { pending[n.id] = (pending[n.id] ?: 1) - 1 } }
+        val mine = (edits[n.id] ?: 0) + 1
+        edits[n.id] = mine; pending[n.id] = (pending[n.id] ?: 0) + 1
+        scope.launch { try { withContext(saver) { runCatching(block) }
+            .onSuccess { if (edits[n.id] == mine) unsaved.remove(n.id) }
+            .onFailure { if (edits[n.id] == mine) unsaved[n.id] = n to (it.message?.takeIf { m -> m.isNotBlank() } ?: "It couldn't be saved") }
+        } finally { pending[n.id] = (pending[n.id] ?: 1) - 1 } }
     }
     val refreshes = remember { kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED) }
     val sends = remember { kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED) }
@@ -124,6 +140,21 @@ fun ScribbleApp() {
     val noteSends = remember { kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.CONFLATED) }
     var noteState by remember { mutableStateOf<ComputerFolders.NoteState?>(null) }
     val openFile = openId?.let { id -> externals.find { it.id == id }?.external }
+    // The same for a file that is only on the computer: is what was written there yet, and did it change there?
+    var linkState by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val changedThere = remember { mutableSetOf<String>() }
+    LaunchedEffect(openFile, onScreen) {
+        if (openFile == null || !Documents.isLink(openFile)) { linkState = null; return@LaunchedEffect }
+        if (!onScreen) return@LaunchedEffect
+        var version: String? = null; var k = 0
+        while (true) {
+            linkState = withContext(Dispatchers.IO) { runCatching { ComputerFolders.call(context, "file_status", "uri" to openFile).let { b -> b.getString("state")?.let { it to b.getString("text").orEmpty() } } }.getOrNull() }
+            val st = linkState?.first
+            if (st == "waiting") { if (k % 4 == 0) withContext(Dispatchers.IO) { runCatching { ComputerFolders.call(context, "file_send", "uri" to openFile) } } }
+            else if (k % 3 == 0) withContext(Dispatchers.IO) { Documents.linkVersion(context, openFile) }?.let { v -> if (version != null && v != version) { changedThere += openFile; refreshes.trySend(Unit) }; version = v }
+            k++; delay(if (st == "sending" || (pending["ext:$openFile"] ?: 0) > 0) 500 else 1500)
+        }
+    }
     LaunchedEffect(Unit) {
         val moves = java.util.concurrent.ConcurrentLinkedQueue<Pair<String, String>>()
         fun tellMoves() { while (true) { val m = moves.peek() ?: return; ComputerFolders.call(context, "note_moved", "path" to m.first, "to" to m.second); moves.remove(m) } }
@@ -170,7 +201,7 @@ fun ScribbleApp() {
         fresh.filter { it.id !in now && settled(it.id) }.forEach { f -> notes.add(f); withContext(Dispatchers.IO) { store.shown(f) } }
         folders = dirs; others = store.otherFiles
         for (i in externals.indices) { val e = externals[i]; if (e.id in quiet || !settled(e.id)) continue
-            val f = withContext(Dispatchers.IO) { if (Documents.isLink(e.external)) return@withContext null; val at = Documents.where(e.external); if (File(at).lastModified() != e.updated) Documents.read(at)?.let { t -> e.copy(body = t, updated = File(at).lastModified()) } else null } ?: continue
+            val f = withContext(Dispatchers.IO) { if (Documents.isLink(e.external)) return@withContext if (changedThere.remove(e.external)) Documents.read(e.external)?.let { t -> e.copy(body = t) } else null; val at = Documents.where(e.external); if (File(at).lastModified() != e.updated) Documents.read(at)?.let { t -> e.copy(body = t, updated = File(at).lastModified()) } else null } ?: continue
             if (settled(e.id) && f.body != e.body && i < externals.size && externals[i].id == e.id) { Documents.shown(Documents.where(e.external), f.body); externals[i] = f } }
     } }
     fun upsert(n: Note) {
@@ -178,13 +209,23 @@ fun ScribbleApp() {
             // A document from elsewhere on the phone: save straight back to its own file.
             val i = externals.indexOfFirst { it.id == n.id }
             if (i >= 0) externals[i] = n else externals.add(n)
-            save(n) { Documents.save(n); store.root?.let { if (n.external.startsWith(it.path + "/")) store.onWrite() }; if (noteState != null) noteSends.trySend(n.external) }
+            save(n) {
+                val text = Documents.save(n)
+                val at = Documents.where(n.external)
+                if (store.root?.let { at.startsWith(it.path + "/") } == true) store.onWrite()
+                // A file in some other folder Ripple keeps in step (opened from Wayfinder, say) has to go out as well.
+                else if (ComputerFolders.isSynced(at)) scope.launch(Dispatchers.IO) { runCatching { ComputerFolders.sync(context, File(at).parent ?: at) } }
+                if (noteState != null) noteSends.trySend(n.external)
+                // It was changed on the computer too, and both were put together: show that, unless more was typed meanwhile.
+                if (text != n.body) scope.launch { val k = externals.indexOfFirst { it.id == n.id }; if (k >= 0 && externals[k].body == n.body) { Documents.shown(at, text); externals[k] = externals[k].copy(body = text) } }
+            }
             return
         }
         val i = notes.indexOfFirst { it.id == n.id }
         if (i >= 0) notes[i] = n else notes.add(0, n)
         save(n) { store.save(n); NotepadWidget.refresh(context) }
     }
+    LaunchedEffect(unsaved.isNotEmpty()) { while (unsaved.isNotEmpty()) { delay(4000); unsaved.values.toList().forEach { (n, _) -> if ((pending[n.id] ?: 0) == 0) upsert(n) } } }
     fun newNote(body: String = "", title: String = "", sketch: Boolean = false): Note {
         val np = context.prefs("scribble")
         val blank = title.isBlank() && body.isBlank() && !sketch
@@ -204,6 +245,7 @@ fun ScribbleApp() {
             upsert(Note(title = old.getString("name", "")?.removeSuffix(".txt").orEmpty().takeIf { it != "Note" } ?: "", body = draft))
             old.edit().clear().apply()
         }
+        tabs.load(store.root?.path.orEmpty())
         loaded = true
     }
     val toast = remember { mutableStateOf<(String) -> Unit>({}) }
@@ -269,13 +311,27 @@ fun ScribbleApp() {
                 .onFailure { toast.value(it.message ?: "Couldn't read that file") }
         }
     }
+    /** Reads a file that isn't one of this folder's notes and shows it: on this phone, or on a computer. */
+    fun openOutside(where: String) = scope.launch {
+        runCatching { withContext(Dispatchers.IO) { if (Documents.isLink(where)) Documents.openLink(context, android.net.Uri.parse(where)) else Documents.open(where) ?: error("It isn't there any more") } }
+            .onSuccess { doc -> externals.removeAll { it.id == doc.id }; externals.add(doc); openId = doc.id }
+            .onFailure { openId = null; toast.value("Couldn't open that file: " + (it.message ?: "it can't be reached")) }
+    }
+    fun openTab(t: OpenTabs.Tab) {
+        val n = notes.firstOrNull { it.id == t.id && it.trashed == 0L } ?: externals.firstOrNull { it.id == t.id } ?: notes.firstOrNull { it.trashed == 0L && it.displayTitle == t.title }
+        when { n != null -> { if (n.id != t.id) tabs.close(t.id); openId = n.id }; t.id.startsWith("ext:") -> openOutside(t.id.removePrefix("ext:")); else -> { tabs.close(t.id); toast.value("“${t.title}” isn't here any more") } }
+    }
+    fun dropIfEmpty(id: String) { notes.find { it.id == id }?.let { n -> if (!n.sketch && n.title.isBlank() && n.body.isBlank()) { tabs.close(id); notes.remove(n); scope.launch(Dispatchers.IO) { store.deleteForever(n) } } } }
+    fun closeTab(t: OpenTabs.Tab) { val next = tabs.close(t.id); if (openId == t.id) { if (next != null) openTab(next) else openId = null }; dropIfEmpty(t.id) }
+    // A file that was open when Android closed Scribble comes back too.
+    LaunchedEffect(loaded) { val id = openId; if (loaded && id != null && id.startsWith("ext:") && externals.none { it.id == id }) openOutside(id.removePrefix("ext:")) }
     val linkTrail = remember { mutableStateListOf<String>() }
     LaunchedEffect(openId) { if (openId == null) linkTrail.clear() }
     fun reloadFrom(tree: android.net.Uri?, vault: Vault? = null, wholePhone: Boolean = false) {
         loaded = false; expanded.clear(); treeSeeded.value = false; query = ""
         scope.launch {
             val list = withContext(saver) { if (wholePhone) store.useWholePhone() else if (vault != null) store.useVault(vault) else store.useFolder(tree); (store.all() to store.folders()).also { it.first.forEach { n -> store.shown(n) } } }
-            notes.clear(); notes.addAll(list.first); folders = list.second; others = store.otherFiles; filter = "all"; loaded = true
+            notes.clear(); notes.addAll(list.first); folders = list.second; others = store.otherFiles; filter = "all"; tabs.load(store.root?.path.orEmpty()); loaded = true
             NotepadWidget.refresh(context)
         }
     }
@@ -283,33 +339,72 @@ fun ScribbleApp() {
     openVault.value = { f ->
         updating = null; picking = false
         if (!Documents.canEditAll()) needAccess = f
-        else { treeMode = true; context.prefs("scribble").edit().putBoolean("viewTree", true).apply(); reloadFrom(null, vault = Vault(f.name, "", f.path)) }
+        else reloadFrom(null, vault = Vault(f.name, "", f.path))
     }
     needAccess?.let { f -> AccessGuide(SpecialAccess.Kind.ALL_FILES, "Scribble needs it to open ${f.name}, the folder from your computer.", onDismiss = { needAccess = null }, onGranted = { needAccess = null; openVault.value(f) }) }
     if (picking) { ComputerFolderPicker(onBack = { picking = false }) { f -> picking = false; openVault.value(f) }; return }
     val open = openId?.let { id -> notes.find { it.id == id } ?: externals.find { it.id == id } }
-    if (open != null) {
-        if (open.sketch) SketchEditor(open, store, onChangeLocal = { n -> val i = notes.indexOfFirst { it.id == n.id }; if (i >= 0) notes[i] = n }, onClose = { openId = null }, onDelete = { upsert(open.copy(trashed = System.currentTimeMillis())); openId = null })
-        else NoteEditor(open, folders, notes, onOpenLink = { t ->
-            // Following a link remembers where you came from, so Back returns to that note (like Obsidian).
-            linkTrail.add(open.id)
-            val target = notes.firstOrNull { it.trashed == 0L && it.displayTitle.equals(t, true) }
-            if (target != null) openId = target.id else newNote(title = t)
-        }, onChange = ::upsert, onClose = {
-            val open = notes.find { it.id == open.id } ?: open   // with the last words typed, saved a moment ago
-            if (open.external.isEmpty() && open.title.isBlank() && open.body.isBlank()) { notes.remove(open); scope.launch(Dispatchers.IO) { store.deleteForever(open) } }
-            openId = linkTrail.removeLastOrNull()?.takeIf { id -> notes.any { it.id == id } || externals.any { it.id == id } }
-        }, onDelete = {
-            if (open.external.isNotEmpty()) { toast.value(if (Documents.isLink(open.external)) "This file lives on your computer. Delete it in Wayfinder or Ripple." else "This file lives in ${java.io.File(open.external).parentFile?.name}. Delete it in Wayfinder."); openId = null }
-            else { upsert(open.copy(trashed = System.currentTimeMillis())); openId = null }
-        }, onClash = { n, text -> scope.launch(saver) { store.keepOther(n, text) } }, onSynced = noteState?.text ?: synced?.takeIf { open.external.isEmpty() || open.external.startsWith(it.local + "/") }?.let { if (it.ok) "In sync with ${it.computer}" else it.status },
-            syncWaiting = noteState?.waiting ?: (synced != null && !synced.ok && !synced.busy), onNewFolder = { f -> folders = (folders + f).distinct(); store.saveFolders(folders) })
-        return
-    }
+    LaunchedEffect(open?.id, open?.displayTitle, loaded) { if (loaded && open != null && open.trashed == 0L) tabs.show(open.id, open.displayTitle) }
+    val strip: @Composable () -> Unit = { TabStrip(tabs, open?.id, useTabs, onPanel = { panel = true }, onOpen = ::openTab, onClose = ::closeTab, onNew = { newNote() }) }
     var newFolder by remember { mutableStateOf(false) }
     var subFolderOf by remember { mutableStateOf<String?>(null) }
-    var allFilesGuide by remember { mutableStateOf(false) }
     var vaultSheet by remember { mutableStateOf(false) }
+    if (!treeSeeded.value && loaded && folders.isNotEmpty()) { treeSeeded.value = true; if (folders.size <= 30) expanded.addAll(folders.flatMap { f -> f.split('/').let { s -> s.indices.map { s.take(it + 1).joinToString("/") } } }.distinct()) }
+    val drawer: @Composable () -> Unit = {
+        val live = remember(notes.toList()) { notes.toList() }
+        FolderPanel(panel, store.fs.label, synced != null, live, folders, others, expanded, open, ::otherIcon, onDismiss = { panel = false },
+            onNote = { panel = false; openId = it.id },
+            onFile = { f -> panel = false
+                val file = File(store.root, f)
+                if (file.extension.lowercase().let { it in Documents.EXT || it in Documents.CODE }) openOutside(file.path)
+                else runCatching {
+                    val type = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
+                    context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(FileProvider.getUriForFile(context, "${context.packageName}.files", file), type).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                }.onFailure { toast.value("No app here can open ${file.name}") } },
+            onNewNote = { f -> panel = false; val n = Note(folder = f); upsert(n); openId = n.id }, onNewFolder = { f -> if (f.isEmpty()) newFolder = true else subFolderOf = f },
+            onTrash = { n -> upsert((notes.find { it.id == n.id } ?: n).copy(trashed = System.currentTimeMillis())); val next = tabs.close(n.id); if (openId == n.id) { openId = null; next?.let(::openTab) } },
+            onVault = { panel = false; openId = null; vaultSheet = true })
+        if (newFolder) InputDialog("New folder", "Folder name", confirm = "Create", onDismiss = { newFolder = false }) { name ->
+            folders = (folders + name).distinct(); store.saveFolders(folders); if (panel) expanded.add(name) else filter = "folder:$name"
+        }
+        subFolderOf?.let { parent -> InputDialog("New folder in ${parent.substringAfterLast('/')}", "Folder name", confirm = "Create", onDismiss = { subFolderOf = null }) { name ->
+            val full = "$parent/${name.trim('/')}"; folders = (folders + full).distinct(); store.saveFolders(folders); expanded.add(parent); expanded.add(full); subFolderOf = null
+        } }
+    }
+    if (open != null) {
+        if (open.sketch) SketchEditor(open, store, onChangeLocal = { n -> val i = notes.indexOfFirst { it.id == n.id }; if (i >= 0) notes[i] = n }, onClose = { openId = null }, onDelete = { upsert(open.copy(trashed = System.currentTimeMillis())); openId = null })
+        else {
+            // Where this file lives and whether the last words are there: always on screen, for every way a note can be on a computer.
+            val at = if (open.external.isEmpty()) store.root?.path.orEmpty() + "/" else Documents.where(open.external)
+            val home = computerFolders.folders.firstOrNull { at.startsWith(it.local + "/") }
+            val failed = unsaved[open.id]?.second; val busy = (pending[open.id] ?: 0) > 0
+            val status: Pair<String, Boolean>? = when {
+                failed != null -> "Not saved yet, trying again: $failed" to true
+                Documents.isLink(open.external) -> linkState?.let { (st, text) -> (if (busy && st != "waiting") "Saving to your computer" else text) to (st == "waiting") } ?: ((if (busy) "Saving to your computer" else "On your computer") to false)
+                noteState != null -> noteState!!.text to noteState!!.waiting
+                home != null -> (if (home.ok) "In sync with ${home.computer}" else home.status) to (!home.ok && !home.busy)
+                ComputerFolders.isSynced(at) -> "From a folder on your computer" to false
+                else -> null
+            }
+            // Every note has its own editor: switching tabs saves the one you leave and opens the other where you left it.
+            androidx.compose.runtime.key(open.id) { NoteEditor(open, status != null, folders, notes, onOpenLink = { t ->
+                // Following a link remembers where you came from, so Back returns to that note (like Obsidian).
+                linkTrail.add(open.id)
+                val target = notes.firstOrNull { it.trashed == 0L && it.displayTitle.equals(t, true) }
+                if (target != null) openId = target.id else newNote(title = t)
+            }, onChange = ::upsert, onClose = {
+                dropIfEmpty(open.id)
+                openId = linkTrail.removeLastOrNull()?.takeIf { id -> notes.any { it.id == id } || externals.any { it.id == id } }
+            }, onDelete = {
+                if (open.external.isNotEmpty()) toast.value(if (Documents.isLink(open.external)) "This file lives on your computer. Delete it in Wayfinder or Ripple." else "This file lives in ${java.io.File(open.external).parentFile?.name}. Delete it in Wayfinder.")
+                else { upsert((notes.find { it.id == open.id } ?: open).copy(trashed = System.currentTimeMillis())); tabs.close(open.id); openId = null }
+            }, onClash = { n, text -> scope.launch(saver) { store.keepOther(n, text) } }, onSynced = status?.first, syncWaiting = status?.second == true, saving = busy, failed = failed != null, strip = strip,
+                onNewFolder = { f -> folders = (folders + f).distinct(); store.saveFolders(folders) }) }
+        }
+        drawer()
+        return
+    }
+    var allFilesGuide by remember { mutableStateOf(false) }
     var stopping by remember { mutableStateOf<ComputerFolder?>(null) }
     stopping?.let { f -> ConfirmDialog("Stop syncing “${f.name}”?", "The files stay on this phone and on ${f.computer}. They just stop updating each other.", "Stop syncing", {
         scope.launch(Dispatchers.IO) { runCatching { ComputerFolders.call(context, "folder_stop", "id" to f.id) } } }, { stopping = null }) }
@@ -367,15 +462,12 @@ fun ScribbleApp() {
         }
     }, confirmButton = { TextButton(onClick = { vaultSheet = false }) { Text("Close") } })
     if (wholePhoneAsk) AccessGuide(SpecialAccess.Kind.ALL_FILES, "Opening the whole phone as one vault needs all files access. Nothing leaves your phone.", onDismiss = { wholePhoneAsk = false }, onGranted = { wholePhoneAsk = false; reloadFrom(null, wholePhone = true) })
-    WonderApp(needs = APP_NEEDS, 
+    WonderApp(needs = APP_NEEDS,
         appName = "Scribble", about = ABOUT,
         title = when { filter == "pinned" -> "Pinned"; filter == "device" -> "On this phone"; filter == "trash" -> "Trash"; filter.startsWith("folder:") -> filter.removePrefix("folder:"); else -> "Scribble" },
         actions = {
             if (filter != "trash") {
-                // Cards → list → folder tree → cards.
-                ToolbarButton(when { treeMode -> WonderIcons.GridView; listMode -> WonderIcons.Hub; else -> WonderIcons.ViewList }, when { treeMode -> "Show as cards"; listMode -> "Show as a folder tree"; else -> "Show as a list" }, {
-                    when { treeMode -> { treeMode = false; listMode = false }; listMode -> { treeMode = true }; else -> listMode = true }
-                    context.prefs("scribble").edit().putBoolean("viewList", listMode).putBoolean("viewTree", treeMode).apply() })
+                ToolbarButton(if (listMode) WonderIcons.GridView else WonderIcons.ViewList, if (listMode) "Show as cards" else "Show as a list", { listMode = !listMode; context.prefs("scribble").edit().putBoolean("viewList", listMode).apply() })
                 ToolbarButton(WonderIcons.Brush, "New sketch", { newNote(sketch = true) })
                 ToolbarButton(WonderIcons.NoteAdd, "New note", { newNote() })
             }
@@ -395,6 +487,8 @@ fun ScribbleApp() {
                 var pv by remember { mutableStateOf(store.prefs.getBoolean("openInPreview", false)) }
                 var lp by remember { mutableStateOf(store.prefs.getBoolean("livePreview", true)) }
                 SwitchRow("Live formatting", lp, { lp = it; store.prefs.edit().putBoolean("livePreview", it).apply() }, subtitle = "Headings, bold, links and tags look formatted while you type, like Obsidian", help = "The Markdown marks stay in your text, faintly, so files open the same in Obsidian.")
+                PanelDivider()
+                SwitchRow("Tabs", useTabs, { useTabs = it; store.prefs.edit().putBoolean("tabs", it).apply() }, subtitle = "Notes you open stay in a row at the top")
                 PanelDivider()
                 SwitchRow("Open notes in preview", pv, { pv = it; store.prefs.edit().putBoolean("openInPreview", it).apply() }, subtitle = "Show formatted Markdown first; tap Edit to change it", help = "Opens notes as formatted text first; tap to edit.")
             }
@@ -472,6 +566,7 @@ fun ScribbleApp() {
             }.sortedWith(compareByDescending<Note> { it.pinned && filter != "trash" }.then(if (sortRecent) compareByDescending { it.updated } else compareBy { it.displayTitle.lowercase() }))
         }
         Column(Modifier.fillMaxSize()) {
+            strip()
             Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SearchField(query, { query = it }, "Search notes")
                 Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { vaultSheet = true }.background((if (synced != null) OnComputerColor else p.accent).copy(alpha = if (synced != null) .16f else .10f)).padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -513,10 +608,9 @@ fun ScribbleApp() {
                 }
                 if (filter != "trash" && filter != "device") Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text("View", style = MaterialTheme.typography.labelMedium, color = p.secondaryText)
-                    fun view(tree: Boolean, list: Boolean) { treeMode = tree; listMode = list; context.prefs("scribble").edit().putBoolean("viewList", list).putBoolean("viewTree", tree).apply() }
-                    Chip("Folders", treeMode, { view(true, false) }, WonderIcons.FolderOpen)
-                    Chip("Cards", !treeMode && !listMode, { view(false, false) }, WonderIcons.GridView)
-                    Chip("List", listMode && !treeMode, { view(false, true) }, WonderIcons.ViewList)
+                    fun view(list: Boolean) { listMode = list; context.prefs("scribble").edit().putBoolean("viewList", list).apply() }
+                    Chip("Cards", !listMode, { view(false) }, WonderIcons.GridView)
+                    Chip("List", listMode, { view(true) }, WonderIcons.ViewList)
                 }
             }
             if (filter == "device") DeviceDocuments(query, needAccess = { allFilesGuide = true }) { path ->
@@ -526,51 +620,11 @@ fun ScribbleApp() {
                 }
             }
             else if (!loaded) LoadingPane("Opening your notes", detail = "Reading your notes folder")
-            else if (shown.isEmpty() && !(treeMode && filter == "all" && query.isBlank() && (folders.isNotEmpty() || others.isNotEmpty()))) EmptyState(
+            else if (shown.isEmpty()) EmptyState(
                 when { query.isNotBlank() -> "No matches"; filter == "trash" -> "Trash is empty"; filter == "pinned" -> "Nothing pinned"; else -> "No notes yet" },
                 when { query.isNotBlank() -> "No note contains “$query”."; filter == "trash" -> "Deleted notes stay here for 30 days."; filter == "pinned" -> "Pin a note from its toolbar to keep it on top."; else -> "Write a note, start a checklist or draw a sketch." },
                 action = if (filter != "trash" && query.isBlank()) ({ WButton("New note", { newNote() }, icon = WonderIcons.NoteAdd, kind = ButtonKind.Primary) }) else null
-            ) else if (treeMode) LazyColumn(Modifier.fillMaxSize(), state = rememberTabTopList(), contentPadding = PaddingValues(12.dp)) {
-                // Folder tree like Obsidian: "Work/Projects" nests under "Work". Tap a folder to open or close it.
-                val all = if (filter == "trash") shown else shown.filter { it.trashed == 0L }
-                val shownOthers = if (filter != "all") emptyList() else others.filter { query.isBlank() || it.substringAfterLast('/').contains(query, true) }
-                val otherRow: @Composable (String, Int) -> Unit = { f, depth -> ListRow(f.substringAfterLast('/'), Modifier.padding(start = (depth * 18).dp), icon = otherIcon(f), tint = p.secondaryText, onClick = {
-                    val file = File(store.root, f)
-                    scope.launch {
-                        val doc = if (file.extension.lowercase().let { it in Documents.EXT || it in Documents.CODE }) withContext(Dispatchers.IO) { Documents.open(file.path) } else null
-                        if (doc != null) { externals.removeAll { it.id == doc.id }; externals.add(doc); openId = doc.id }
-                        else runCatching {
-                            val type = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
-                            context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(FileProvider.getUriForFile(context, "${context.packageName}.files", file), type).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-                        }.onFailure { toast.value("No app here can open ${file.name}") }
-                    }
-                }) }
-                val paths = (all.map { it.folder }.filter { it.isNotBlank() } + (if (query.isBlank()) folders else emptyList()) + shownOthers.map { it.substringBeforeLast('/', "") }.filter { it.isNotEmpty() }).flatMap { f -> f.split('/').indices.map { k -> f.split('/').take(k + 1).joinToString("/") } }.distinct().sorted()
-                fun visible(path: String) = path.split('/').let { parts -> (1 until parts.size).all { k -> parts.take(k).joinToString("/") in expanded } }
-                if (!treeSeeded.value && paths.isNotEmpty()) { treeSeeded.value = true; expanded.addAll(if (paths.size <= 30) paths else paths.filter { '/' !in it }) }
-                paths.filter { visible(it) }.forEach { path ->
-                    val depth = path.count { it == '/' }
-                    val open = path in expanded
-                    item(key = "f:$path") {
-                        ListRow(path.substringAfterLast('/'), Modifier.padding(start = (depth * 18).dp), subtitle = (all.count { it.folder == path || it.folder.startsWith("$path/") } + shownOthers.count { it.startsWith("$path/") }).let { n -> if (n == 0) "Empty" else "$n file${if (n == 1) "" else "s"}" },
-                            icon = if (open) WonderIcons.FolderOpen else WonderIcons.Folder, tint = Color(0xFF4A90E2),
-                            trailing = { Row(verticalAlignment = Alignment.CenterVertically) {
-                                androidx.compose.material3.IconButton(onClick = { val n = Note(folder = path); upsert(n); openId = n.id }) { Icon(WonderIcons.NoteAdd, "New note in ${path.substringAfterLast('/')}", tint = p.accent) }
-                                androidx.compose.material3.IconButton(onClick = { subFolderOf = path }) { Icon(WonderIcons.CreateNewFolder, "New folder inside", tint = p.accent) }
-                                Icon(if (open) WonderIcons.ExpandLess else WonderIcons.ExpandMore, null, tint = p.secondaryText) } },
-                            onClick = { if (open) expanded.removeAll { it == path || it.startsWith("$path/") } else expanded.add(path) })
-                    }
-                    if (open) items(all.filter { it.folder == path }, key = { "n:" + it.id }) { n ->
-                        ListRow(n.displayTitle, Modifier.padding(start = ((depth + 1) * 18).dp), subtitle = n.preview.lineSequence().drop(1).firstOrNull { it.isNotBlank() }?.take(80),
-                            icon = if (n.sketch) WonderIcons.Brush else WonderIcons.Description, tint = if (n.pinned) Color(0xFFE39A12) else p.secondaryText, onClick = { openId = n.id })
-                    }
-                    if (open) items(shownOthers.filter { it.substringBeforeLast('/', "") == path }, key = { "o:$it" }) { f -> otherRow(f, depth + 1) }
-                }
-                val loose = all.filter { it.folder.isBlank() }
-                if (loose.isNotEmpty()) item { Text("Not in a folder", Modifier.padding(12.dp, 14.dp, 12.dp, 4.dp), style = MaterialTheme.typography.labelLarge, color = p.secondaryText) }
-                items(loose, key = { "n:" + it.id }) { n -> ListRow(n.displayTitle, icon = if (n.sketch) WonderIcons.Brush else WonderIcons.Description, tint = if (n.pinned) Color(0xFFE39A12) else p.secondaryText, onClick = { openId = n.id }) }
-                items(shownOthers.filter { '/' !in it }, key = { "o:$it" }) { f -> otherRow(f, 0) }
-            } else if (listMode) LazyColumn(Modifier.fillMaxSize(), state = rememberTabTopList(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            ) else if (listMode) LazyColumn(Modifier.fillMaxSize(), state = homeList, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 // List view: swipe right to pin or unpin, left to move to the trash (with Undo).
                 items(shown, key = { it.id }) { n -> Box(Modifier.animateItemPlacement()) {
                     val card = @Composable { NoteCard(n, store, onClick = { if (n.trashed == 0L) openId = n.id }, trash = n.trashed > 0,
@@ -583,7 +637,7 @@ fun ScribbleApp() {
                         end = SwipeAction("Trash", WonderIcons.Delete, p.danger, destructive = true) { upsert(n.copy(trashed = System.currentTimeMillis())); toast.value("Moved to the Trash. You can restore it from there for 30 days") },
                         modifier = Modifier.clip(RoundedCornerShape(p.panelRadius + 4.dp))) { card() }
                 }}
-            } else LazyVerticalStaggeredGrid(StaggeredGridCells.Adaptive(160.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp),
+            } else LazyVerticalStaggeredGrid(StaggeredGridCells.Adaptive(160.dp), Modifier.fillMaxSize(), state = homeGrid, contentPadding = PaddingValues(16.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp), verticalItemSpacing = 10.dp) {
                 items(shown, key = { it.id }) { n -> Box(Modifier.animateItemPlacement()) {
                     NoteCard(n, store, onClick = { if (n.trashed == 0L) openId = n.id }, trash = n.trashed > 0,
@@ -599,15 +653,10 @@ fun ScribbleApp() {
         Panel { TEMPLATES.forEachIndexed { i, (name, icon, body) -> if (i > 0) PanelDivider()
             ListRow(name, subtitle = body.lineSequence().filter { it.isNotBlank() }.take(2).joinToString(" · ").take(60), icon = icon, tint = wonderPalette().accent, onClick = { templates = false; newNote(body, if (name == "Meeting") "Meeting " + java.time.LocalDate.now() else "") }) } }
     }, confirmButton = { TextButton(onClick = { templates = false }) { Text("Cancel") } })
-    if (newFolder) InputDialog("New folder", "Folder name", confirm = "Create", onDismiss = { newFolder = false }) { name ->
-        folders = (folders + name).distinct(); store.saveFolders(folders); if (!treeMode) filter = "folder:$name" else expanded.add(name)
-    }
-    subFolderOf?.let { parent -> InputDialog("New folder in ${parent.substringAfterLast('/')}", "Folder name", confirm = "Create", onDismiss = { subFolderOf = null }) { name ->
-        val full = "$parent/${name.trim('/')}"; folders = (folders + full).distinct(); store.saveFolders(folders); expanded.add(parent); expanded.add(full); subFolderOf = null
-    } }
     if (confirmEmpty) ConfirmDialog("Empty trash?", "Notes in the trash will be deleted permanently.", "Empty trash", onConfirm = {
         notes.filter { it.trashed > 0 }.forEach { n -> notes.remove(n); scope.launch(Dispatchers.IO) { store.deleteForever(n) } }
     }, onDismiss = { confirmEmpty = false }, danger = true)
+    drawer()
 }
 
 private fun readText(context: Context, uri: Uri): Pair<String, String> {
@@ -685,10 +734,12 @@ fun countWords(t: String): Int {
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, onOpenLink: (String) -> Unit, onChange: (Note) -> Unit, onClose: () -> Unit, onDelete: () -> Unit, onClash: (Note, String) -> Unit = { _, _ -> }, onSynced: String? = null, syncWaiting: Boolean = false, onNewFolder: (String) -> Unit) {
+private fun NoteEditor(note: Note, onComputer: Boolean, folders: List<String>, allNotes: List<Note>, onOpenLink: (String) -> Unit, onChange: (Note) -> Unit, onClose: () -> Unit, onDelete: () -> Unit, onClash: (Note, String) -> Unit = { _, _ -> }, onSynced: String? = null, syncWaiting: Boolean = false, saving: Boolean = false, failed: Boolean = false, strip: @Composable () -> Unit = {}, onNewFolder: (String) -> Unit) {
     val context = LocalContext.current
     var title by remember(note.id) { mutableStateOf(note.title) }
-    var body by remember(note.id) { mutableStateOf(TextFieldValue(note.body)) }
+    // Opens where you left it: scrolled to the same place, with the cursor where it was.
+    val place = remember { Places.get(context, note.id) }
+    var body by remember(note.id) { mutableStateOf(TextFieldValue(note.body, TextRange(place.second.coerceIn(0, note.body.length)))) }
     val undo = remember(note.id) { ArrayDeque<TextFieldValue>() }
     val redo = remember(note.id) { ArrayDeque<TextFieldValue>() }
     var lastSnap by remember(note.id) { mutableLongStateOf(0L) }
@@ -715,26 +766,43 @@ private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, 
     var cursorKeys by rememberSaveable { mutableStateOf(false) }
     val linkTitles = remember(allNotes.size) { allNotes.filter { it.trashed == 0L && it.id != note.id && !it.sketch }.sortedByDescending { it.updated }.map { it.displayTitle } }
     val insertScope = rememberCoroutineScope()
-    val bodyScroll = rememberScrollState()
-    val bring = remember { androidx.compose.foundation.relocation.BringIntoViewRequester() }
+    val bodyScroll = rememberScrollState(place.first)
+    // For keeping the cursor in view: the scrolled page, the field that has the cursor (and its layout), and how much of the page shows.
+    var page by remember { mutableStateOf<androidx.compose.ui.layout.LayoutCoordinates?>(null) }
+    var bodyAt by remember { mutableStateOf<androidx.compose.ui.layout.LayoutCoordinates?>(null) }
+    var segLayout by remember { mutableStateOf<Pair<Int, androidx.compose.ui.text.TextLayoutResult>?>(null) }
+    val segAt = remember { HashMap<Int, androidx.compose.ui.layout.LayoutCoordinates>() }
+    var visible by remember { mutableIntStateOf(0) }
     var bodyLayout by remember { mutableStateOf<androidx.compose.ui.text.TextLayoutResult?>(null) }
     val titleFocus = remember { androidx.compose.ui.focus.FocusRequester() }
     LaunchedEffect(note.id) { if (note.title.isEmpty() && note.body.isEmpty()) runCatching { delay(150); titleFocus.requestFocus() } }
+    // What was handed over for saving and hasn't come back as [note] yet: seeing that is no news from elsewhere.
+    val sent = remember(note.id) { ArrayDeque<String>() }
+    fun hand() { sent.addLast(current.body); if (sent.size > 50) sent.removeFirst(); onChange(current) }
     LaunchedEffect(title, body.text) {
         if (title == current.title && body.text == current.body) return@LaunchedEffect
         delay(context.prefs("scribble").getInt("saveDelay", 350).toLong())
         current = current.copy(title = title, body = body.text, updated = System.currentTimeMillis())
-        onChange(current)
+        hand()
     }
     // Leaving (Back, another app, screen off) saves the last words at once instead of after the usual pause.
     fun flush() {
         if (title == current.title && body.text == current.body) return
-        current = current.copy(title = title, body = body.text, updated = System.currentTimeMillis()); onChange(current)
+        current = current.copy(title = title, body = body.text, updated = System.currentTimeMillis()); hand()
     }
     val editing = rememberIsResumed()
-    LaunchedEffect(editing) { if (!editing) flush() }
+    fun leave() { flush(); Places.set(context, note.id, bodyScroll.value, body.selection.start) }
+    LaunchedEffect(editing) { if (!editing) leave() }
+    // Also when another tab or a linked note takes its place.
+    DisposableEffect(Unit) { onDispose { leave() } }
     // The file changed on the computer while it is open here: show it, keeping the cursor and anything just typed.
     LaunchedEffect(note) {
+        val own = sent.lastIndexOf(note.body)
+        if (own >= 0) {
+            // An own save, perhaps an older one than the last (the screen can lag behind): taken for a change it would undo what was typed since.
+            repeat(own + 1) { sent.removeFirst() }
+            if (note.body != current.body) return@LaunchedEffect
+        }
         if (note.body != current.body) {
             val text = mergeEdits(current.body, body.text, note.body)
             if (text == null) onClash(note, note.body)
@@ -743,7 +811,7 @@ private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, 
         if (title == current.title) title = note.title
         current = note
     }
-    fun update(n: Note) { current = n.copy(title = title, body = body.text); onChange(current) }
+    fun update(n: Note) { current = n.copy(title = title, body = body.text); hand() }
     fun setBody(v: TextFieldValue, snapshot: Boolean = true) {
         val now = System.currentTimeMillis()
         if (snapshot && v.text != body.text && (now - lastSnap > 800 || undo.isEmpty())) { undo.addLast(body); if (undo.size > 200) undo.removeFirst(); redo.clear(); lastSnap = now }
@@ -768,13 +836,24 @@ private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, 
         context.getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(android.content.ClipData.newPlainText("Scribble", body.text.substring(sel.min, sel.max)))
         if (cut) setBody(TextFieldValue(body.text.removeRange(sel.min, sel.max), TextRange(sel.min)))
     }
-    // Keep the cursor on screen as it moves, whether you type or use the arrow buttons.
-    LaunchedEffect(body.selection.end, body.text.length) {
-        val lay = bodyLayout ?: return@LaunchedEffect
-        if (!bodyFocused || body.text.isEmpty()) return@LaunchedEffect
-        val r = runCatching { lay.getCursorRect(body.selection.end.coerceIn(0, body.text.length)) }.getOrNull() ?: return@LaunchedEffect
-        // The field starts below the title; scroll so the cursor line sits inside the visible area.
-        bring.bringIntoView(androidx.compose.ui.geometry.Rect(r.left, r.top - 24f, r.right + 1f, r.bottom + 24f))
+    // Keep the line you are on in view, whether you type, use the arrow buttons or the keyboard slides up. Runs again when the text has
+    // been laid out: it used to look only at the layout from before the key press, so a new line stayed under the keyboard.
+    val margin = with(androidx.compose.ui.platform.LocalDensity.current) { 56.dp.toPx() }
+    val focusedSince = remember(bodyFocused) { android.os.SystemClock.uptimeMillis() }
+    LaunchedEffect(body.selection.end, bodyLayout, segLayout, visible, bodyFocused) {
+        if (!bodyFocused || visible <= 0) return@LaunchedEffect
+        // A tap gives the page focus first and moves the cursor there a moment later: going to the old place in between made the page lurch.
+        delay(250 - (android.os.SystemClock.uptimeMillis() - focusedSince))
+        val inSeg = focusedSeg >= 0
+        val lay = (if (inSeg) segLayout?.takeIf { it.first == focusedSeg }?.second else bodyLayout) ?: return@LaunchedEffect
+        val field = (if (inSeg) segAt[focusedSeg] else bodyAt)?.takeIf { it.isAttached } ?: return@LaunchedEffect
+        val pg = page?.takeIf { it.isAttached } ?: return@LaunchedEffect
+        val from = if (inSeg) splitSegments(body.text).getOrNull(focusedSeg)?.start ?: return@LaunchedEffect else 0
+        val r = runCatching { lay.getCursorRect((body.selection.end - from).coerceIn(0, lay.layoutInput.text.length)) }.getOrNull() ?: return@LaunchedEffect
+        val top = pg.localPositionOf(field, Offset(0f, r.top)).y; val bottom = top + r.height
+        val m = margin.coerceAtMost(visible / 4f)
+        val to = when { bottom + m > bodyScroll.value + visible -> bottom + m - visible; top - m / 2 < bodyScroll.value -> top - m / 2; else -> return@LaunchedEffect }
+        bodyScroll.animateScrollTo(to.toInt().coerceAtLeast(0), androidx.compose.animation.core.tween(80))
     }
     val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
         if (uri != null) runCatching {
@@ -817,7 +896,7 @@ private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, 
             WonderMenuItem(if (current.folder.isEmpty()) "Move to folder" else "Folder: ${current.folder}", WonderIcons.DriveFileMove) { folderMenu = true },
             WonderMenuItem("Print or save as PDF", WonderIcons.Print) { NotePrinter.print(context, title.ifBlank { current.displayTitle }, body.text) },
             WonderMenuItem("Export as file", WonderIcons.Download) { exporter.launch((title.ifBlank { current.displayTitle }).replace(Regex("[\\\\/:*?\"<>|]"), "_") + ".md") },
-            WonderMenuItem("Move to trash", WonderIcons.Delete, danger = true) { onDelete() },
+            WonderMenuItem("Move to trash", WonderIcons.Delete, danger = true) { flush(); onDelete() },
         )
     ) {
         val noteToast = LocalToast.current
@@ -827,9 +906,10 @@ private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, 
         val sp0 = context.prefs("scribble")
         // The paper is a little see-through, so the scene behind (and the letters you type floating up in it) shows faintly.
         Column(Modifier.fillMaxSize().background(bg.copy(alpha = .8f))) {
-            Column(Modifier.weight(1f).verticalScroll(bodyScroll).padding(horizontal = 20.dp, vertical = 12.dp)) {
-                // A Ripple notepad is a file on this phone that Ripple keeps in step with a computer: say so where it can't be missed.
-                if (onSynced != null) OnComputerBadge(Modifier.padding(bottom = 8.dp), onSynced, syncWaiting)
+            strip()
+            // Whether this is on a computer and has arrived there. Above the page, so it is there however far you have scrolled.
+            if (onSynced != null) OnComputerBadge(Modifier.padding(start = 14.dp, end = 14.dp, top = 6.dp), onSynced, syncWaiting)
+            Column(Modifier.weight(1f).onSizeChanged { visible = it.height }.verticalScroll(bodyScroll).onGloballyPositioned { page = it }.padding(horizontal = 20.dp, vertical = 12.dp)) {
                 BasicTextField(title, { title = it.take(200).replace("\n", "") }, Modifier.fillMaxWidth().focusRequester(titleFocus),
                     textStyle = MaterialTheme.typography.headlineSmall.copy(color = p.text, fontWeight = FontWeight.SemiBold),
                     cursorBrush = SolidColor(p.accent), keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
@@ -877,7 +957,7 @@ private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, 
                         val table = if (cont == null) convertPastedTable(body, v, context) else null
                         if (cont != null) setBody(TextFieldValue(cont.first, TextRange(cont.second))) else if (table != null) setBody(table) else setBody(v)
                     }
-                    if (single) BasicTextField(body, onBody, Modifier.fillMaxWidth().defaultMinSize(minHeight = 400.dp).focusRequester(bodyFocus).bringIntoViewRequester(bring).onFocusChanged { bodyFocused = it.isFocused; singleFocused = it.isFocused }.drawBehind {
+                    if (single) BasicTextField(body, onBody, Modifier.fillMaxWidth().defaultMinSize(minHeight = 400.dp).focusRequester(bodyFocus).onGloballyPositioned { bodyAt = it }.onFocusChanged { bodyFocused = it.isFocused; singleFocused = it.isFocused }.drawBehind {
                     // A rule under each real line of text (headings are taller), then evenly spaced below the last one.
                     val step = lineHeight.toPx()
                     val lay = bodyLayout
@@ -902,7 +982,7 @@ private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, 
                                 val inSeg = body.selection.start in sg.start..sg.end && segs.indexOfLast { !it.table && body.selection.start in it.start..it.end } == i
                                 val local = if (inSeg) TextRange((body.selection.start - sg.start).coerceIn(0, shown.length), (body.selection.end - sg.start).coerceIn(0, shown.length)) else TextRange.Zero
                                 BasicTextField(TextFieldValue(shown, local), { v -> onBody(TextFieldValue(body.text.replaceRange(sg.start, sg.end, v.text + raw.substring(shown.length)), TextRange(sg.start + v.selection.start, sg.start + v.selection.end))) },
-                                    Modifier.fillMaxWidth().defaultMinSize(minHeight = if (i == segs.lastIndex) 240.dp else 30.dp).focusRequester(segFocus[i]).onFocusChanged { if (it.isFocused) { focusedSeg = i; bodyFocused = true } else if (focusedSeg == i) { focusedSeg = -1; bodyFocused = false } }.drawBehind {
+                                    Modifier.fillMaxWidth().defaultMinSize(minHeight = if (i == segs.lastIndex) 240.dp else 30.dp).focusRequester(segFocus[i]).onGloballyPositioned { segAt[i] = it }.onFocusChanged { if (it.isFocused) { focusedSeg = i; bodyFocused = true } else if (focusedSeg == i) { focusedSeg = -1; bodyFocused = false } }.drawBehind {
                                         val step = lineHeight.toPx()
                                         var y = step - 2
                                         if (showRules) while (y < size.height) { drawLine(ruled, Offset(0f, y), Offset(size.width, y), 1.5f); y += step }
@@ -946,6 +1026,7 @@ private fun NoteEditor(note: Note, folders: List<String>, allNotes: List<Note>, 
                 val words = wordCount + countWords(title)
                 Text("$words word${if (words == 1) "" else "s"} · ${body.text.length} characters · ${(words / 220).coerceAtLeast(if (words > 0) 1 else 0)} min read",
                     style = MaterialTheme.typography.labelMedium, color = p.secondaryText, modifier = Modifier.weight(1f))
+                Text(if (failed) "Not saved yet" else if (saving || body.text != current.body || title != current.title) "Saving" else if (onComputer) "" else "Saved", Modifier.padding(end = 8.dp), style = MaterialTheme.typography.labelMedium, color = if (failed) p.danger else p.secondaryText)
                 current.checklist?.let { (d, t) -> Text("☑ $d/$t", style = MaterialTheme.typography.labelMedium, color = p.accent) }
             }
         }
