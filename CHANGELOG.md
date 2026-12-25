@@ -1,5 +1,11 @@
 # Scribble changelog
 
+## v0.14.1
+
+- **Cards no longer lie over each other** (reported 25 December). The animation that moved cards to a new place is gone from this view: it could leave cards drawn where they used to be. Sketches keep the same height while their picture loads, so the cards under them stay put
+- **More room for your notes**: once you scroll down, the panels about folders slide away. They return at the top
+- Back closes an open menu again. On Android 13 and later it did nothing
+
 ## v0.14.0
 
 - **Folder panel**: the tree slides in from the left over a note or the list, with search. Hold a folder or note for more

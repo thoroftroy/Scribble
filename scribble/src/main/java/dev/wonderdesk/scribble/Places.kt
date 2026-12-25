@@ -98,7 +98,7 @@ fun TabStrip(tabs: OpenTabs, current: String?, showTabs: Boolean, onPanel: () ->
                     .border(1.dp, if (on) p.accent.copy(alpha = .6f) else Color.Transparent, RoundedCornerShape(10.dp)).combinedClickable(onClick = { onOpen(t) }, onLongClick = { menu = true }).padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(t.title, Modifier.weight(1f, fill = false), color = if (on) p.text else p.secondaryText, style = MaterialTheme.typography.labelLarge.copy(fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Box(Modifier.size(30.dp, 34.dp).clickable { onClose(t) }, contentAlignment = Alignment.Center) { Icon(WonderIcons.Close, "Close ${t.title}", Modifier.size(14.dp), tint = p.secondaryText) }
-                    DropdownMenu(menu, { menu = false }) {
+                    DropdownMenu(menu, { menu = false }) { MenuBack { menu = false };
                         DropdownMenuItem({ Text("Close the others") }, { menu = false; tabs.list.toList().filter { it.id != t.id }.forEach(onClose) })
                         DropdownMenuItem({ Text("Close all") }, { menu = false; tabs.list.toList().forEach(onClose) })
                     }
@@ -159,7 +159,7 @@ fun FolderPanel(open: Boolean, title: String, onComputer: Boolean, notes: List<N
                                 Text(l.name, Modifier.weight(1f), color = if (l.file != null) p.secondaryText else p.text, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = if (on || l.folder != null) FontWeight.Medium else FontWeight.Normal), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 if (l.folder != null && l.count > 0) Text("${l.count}", color = p.secondaryText, style = MaterialTheme.typography.labelSmall)
                             }
-                            DropdownMenu(menu, { menu = false }) {
+                            DropdownMenu(menu, { menu = false }) { MenuBack { menu = false };
                                 if (l.folder != null) {
                                     DropdownMenuItem({ Text("New note here") }, { menu = false; onNewNote(l.folder) }, leadingIcon = { Icon(WonderIcons.NoteAdd, null) })
                                     DropdownMenuItem({ Text("New folder inside") }, { menu = false; onNewFolder(l.folder) }, leadingIcon = { Icon(WonderIcons.CreateNewFolder, null) })

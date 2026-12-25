@@ -565,10 +565,15 @@ fun ScribbleApp() {
                 } && (query.isBlank() || n.title.contains(query, true) || n.body.contains(query, true))
             }.sortedWith(compareByDescending<Note> { it.pinned && filter != "trash" }.then(if (sortRecent) compareByDescending { it.updated } else compareBy { it.displayTitle.lowercase() }))
         }
+        // Once you are a few notes down, what is about folders makes room for the notes; back at the top it returns. The gap between the two
+        // keeps it from flickering when the extra room itself moves the list.
+        var deep by remember { mutableStateOf(false) }
+        LaunchedEffect(listMode) { snapshotFlow { if (listMode) homeList.firstVisibleItemIndex to homeList.firstVisibleItemScrollOffset else homeGrid.firstVisibleItemIndex to homeGrid.firstVisibleItemScrollOffset }.collect { (i, o) -> if (i >= 3) deep = true else if (i == 0 && o < 30) deep = false } }
         Column(Modifier.fillMaxSize()) {
             strip()
             Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SearchField(query, { query = it }, "Search notes")
+                androidx.compose.animation.AnimatedVisibility(!deep || filter == "device") { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { vaultSheet = true }.background((if (synced != null) OnComputerColor else p.accent).copy(alpha = if (synced != null) .16f else .10f)).padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (synced != null) ComputerGlyph(Modifier.size(24.dp), OnComputerColor) else androidx.compose.material3.Icon(WonderIcons.FolderOpen, null, tint = p.accent)
                     Column(Modifier.padding(start = 10.dp).weight(1f)) {
@@ -598,6 +603,7 @@ fun ScribbleApp() {
                         TextButton(onClick = { hidden = true; context.prefs("scribble").edit().putBoolean("vaultHintHidden", true).apply() }) { Text("Hide") }
                     }
                 }
+                } }
                 Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Chip("All notes", filter == "all", { filter = "all" }, WonderIcons.Notes)
                     Chip("Pinned", filter == "pinned", { filter = "pinned" }, WonderIcons.PushPin)
@@ -639,7 +645,9 @@ fun ScribbleApp() {
                 }}
             } else LazyVerticalStaggeredGrid(StaggeredGridCells.Adaptive(160.dp), Modifier.fillMaxSize(), state = homeGrid, contentPadding = PaddingValues(16.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp), verticalItemSpacing = 10.dp) {
-                items(shown, key = { it.id }) { n -> Box(Modifier.animateItemPlacement()) {
+                // No animateItemPlacement here: in this kind of grid it leaves cards drawn where they were when their neighbours' heights
+                // change or the grid scrolls, so they lay over each other and some never came into view.
+                items(shown, key = { it.id }) { n -> Box {
                     NoteCard(n, store, onClick = { if (n.trashed == 0L) openId = n.id }, trash = n.trashed > 0,
                         onRestore = { val r = n.copy(trashed = 0L); val i = notes.indexOfFirst { it.id == n.id }; if (i >= 0) notes[i] = r; scope.launch(Dispatchers.IO) { store.restore(r) } },
                         onDeleteForever = { notes.remove(n); scope.launch(Dispatchers.IO) { store.deleteForever(n) } },
@@ -691,8 +699,11 @@ private fun NoteCard(n: Note, store: NoteStore, onClick: () -> Unit, trash: Bool
             }
             if (n.sketch) {
                 val bmp = produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, n.updated) { value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runCatching { store.sketchBitmap(n)?.let { b -> android.graphics.BitmapFactory.decodeByteArray(b, 0, b.size)?.asImageBitmap() } }.getOrNull() } }.value
-                if (bmp != null) androidx.compose.foundation.Image(bmp, null, Modifier.fillMaxWidth().heightIn(max = 160.dp).clip(RoundedCornerShape(6.dp)))
-                else Icon(WonderIcons.Brush, null, tint = p.secondaryText)
+                // The same height before and after the picture is there, so the cards below don't jump.
+                Box(Modifier.fillMaxWidth().height(130.dp).clip(RoundedCornerShape(6.dp)), contentAlignment = Alignment.Center) {
+                    if (bmp != null) androidx.compose.foundation.Image(bmp, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Fit)
+                    else Icon(WonderIcons.Brush, null, tint = p.secondaryText)
+                }
             } else if (n.preview.isNotBlank()) Text(n.preview, style = MaterialTheme.typography.bodyMedium, color = p.text.copy(alpha = .8f), maxLines = LocalContext.current.prefs("scribble").getInt("cardLines", 8), overflow = TextOverflow.Ellipsis)
             n.checklist?.let { (done, total) ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -705,7 +716,7 @@ private fun NoteCard(n: Note, store: NoteStore, onClick: () -> Unit, trash: Bool
                 Text(relativeTime(n.updated), style = MaterialTheme.typography.labelSmall, color = p.secondaryText)
             }
         }
-        DropdownMenu(menu, { menu = false }, Modifier.background(p.panel)) {
+        DropdownMenu(menu, { menu = false }, Modifier.background(p.panel)) { MenuBack { menu = false };
             if (trash) {
                 DropdownMenuItem({ Text("Restore") }, { menu = false; onRestore() }, leadingIcon = { Icon(WonderIcons.Restore, null) })
                 DropdownMenuItem({ Text("Delete forever", color = p.danger) }, { menu = false; onDeleteForever() }, leadingIcon = { Icon(WonderIcons.Delete, null, tint = p.danger) })

@@ -169,7 +169,7 @@ fun TableEditor(markdown: String, onChange: (String) -> Unit) {
                             }
                         }.clickable { rowMenu = r }, contentAlignment = Alignment.Center) {
                             Text(if (r == 0) "▾" else "⋮⋮", color = p.secondaryText, style = MaterialTheme.typography.labelMedium)
-                            DropdownMenu(rowMenu == r, { rowMenu = null }) {
+                            DropdownMenu(rowMenu == r, { rowMenu = null }) { MenuBack { rowMenu = null };
                                 if (r == 0) {
                                     DropdownMenuItem({ Text("Insert row below") }, { rowMenu = null; commit(grid.copy(rows = grid.rows.toMutableList().also { it.add(1, List(cols) { "" }) })) })
                                     DropdownMenuItem({ Text("Add a column") }, { rowMenu = null; commit(Grid(grid.rows.map { it + "" }, grid.align + 'l')) })
@@ -198,7 +198,7 @@ fun TableEditor(markdown: String, onChange: (String) -> Unit) {
                                     Modifier.fillMaxWidth(), singleLine = false, cursorBrush = SolidColor(p.accent),
                                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = p.text, fontWeight = if (r == 0) FontWeight.Bold else FontWeight.Normal, textAlign = when (grid.align.getOrElse(c) { 'l' }) { 'c' -> TextAlign.Center; 'r' -> TextAlign.End; else -> TextAlign.Start }))
                                 if (r == 0) Box(Modifier.align(Alignment.TopEnd).offset(x = 20.dp, y = (-6).dp).size(22.dp).clickable { colMenu = c }, contentAlignment = Alignment.Center) { Text("▾", color = p.secondaryText, style = MaterialTheme.typography.labelSmall) }
-                                if (r == 0) DropdownMenu(colMenu == c, { colMenu = null }) {
+                                if (r == 0) DropdownMenu(colMenu == c, { colMenu = null }) { MenuBack { colMenu = null };
                                     DropdownMenuItem({ Text("Sort A to Z (small to large)") }, { colMenu = null; commit(sortGrid(grid, c, false)) })
                                     DropdownMenuItem({ Text("Sort Z to A (large to small)") }, { colMenu = null; commit(sortGrid(grid, c, true)) })
                                     DropdownMenuItem({ Text("Align left") }, { colMenu = null; commit(grid.copy(align = grid.align.toMutableList().also { while (it.size <= c) it.add('l'); it[c] = 'l' })) })
