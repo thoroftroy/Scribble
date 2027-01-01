@@ -1,11 +1,12 @@
 # Scribble changelog
 
-## Unreleased
+## v0.15.0
 
 - **Long notes and big text files are fast.** Typing in a long file used to lay out the whole file again at every letter. Now only the paragraph you type in is, so a file of 400,000 characters types like an empty note. Undo, formatting, lists and links work as before
 - **A handle at the side to get around**, like in Google Docs: drag it to fly through a note, with its headings beside it. Tap a heading to go there
 - **You stay where you were.** Going to another app or another tab and back no longer scrolls the note to the cursor or the end
 - The line with words and characters stays on one line, and the ruled lines below the text keep the distance of the text with large system fonts
+- **Every question and name box follows your look.** Many of them had stock purple buttons, and stayed light in the dark looks
 
 ## v0.14.1
 
