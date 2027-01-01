@@ -15,6 +15,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
@@ -47,6 +48,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.focus.focusRequester
@@ -778,6 +780,12 @@ private fun NoteEditor(note: Note, onComputer: Boolean, folders: List<String>, a
     val linkTitles = remember(allNotes.size) { allNotes.filter { it.trashed == 0L && it.id != note.id && !it.sketch }.sortedByDescending { it.updated }.map { it.displayTitle } }
     val insertScope = rememberCoroutineScope()
     val bodyScroll = rememberScrollState(place.first)
+    // Decided when the note opens (or grows well past it), so the page doesn't change under your hands.
+    var long by remember(note.id) { mutableStateOf(isLong(note.body)) }
+    LaunchedEffect(body.text.length / 2000) { if (!long && body.text.length > LONG_NOTE * 2) long = isLong(body.text) }
+    val longState = remember(note.id) { LongEditorState() }
+    // Since you came back: until you touch the page or write, it stays where you left it.
+    var away by remember(note.id) { mutableStateOf<Pair<Int, TextFieldValue>?>(null) }
     // For keeping the cursor in view: the scrolled page, the field that has the cursor (and its layout), and how much of the page shows.
     var page by remember { mutableStateOf<androidx.compose.ui.layout.LayoutCoordinates?>(null) }
     var bodyAt by remember { mutableStateOf<androidx.compose.ui.layout.LayoutCoordinates?>(null) }
@@ -802,8 +810,15 @@ private fun NoteEditor(note: Note, onComputer: Boolean, folders: List<String>, a
         current = current.copy(title = title, body = body.text, updated = System.currentTimeMillis()); hand()
     }
     val editing = rememberIsResumed()
-    fun leave() { flush(); Places.set(context, note.id, bodyScroll.value, body.selection.start) }
-    LaunchedEffect(editing) { if (!editing) leave() }
+    var preview by rememberSaveable(note.id) { mutableStateOf(note.body.isNotBlank() && context.prefs("scribble").getBoolean("openInPreview", false)) }
+    fun leave() { flush(); Places.set(context, note.id, if (long && !preview) longState.at else bodyScroll.value, body.selection.start) }
+    LaunchedEffect(editing) {
+        if (!editing) { leave(); away = bodyScroll.value to body; longState.holdHere(); return@LaunchedEffect }
+        // The focus and the keyboard come back one after the other, and each used to scroll to the cursor, which was often at the very end.
+        val (at, was) = away ?: return@LaunchedEffect
+        val end = android.os.SystemClock.uptimeMillis() + 1500
+        while (away != null && body === was && android.os.SystemClock.uptimeMillis() < end) { if (bodyScroll.value != at) bodyScroll.scrollTo(at); androidx.compose.runtime.withFrameNanos { } }
+    }
     // Also when another tab or a linked note takes its place.
     DisposableEffect(Unit) { onDispose { leave() } }
     // The file changed on the computer while it is open here: show it, keeping the cursor and anything just typed.
@@ -825,7 +840,10 @@ private fun NoteEditor(note: Note, onComputer: Boolean, folders: List<String>, a
     fun update(n: Note) { current = n.copy(title = title, body = body.text); hand() }
     fun setBody(v: TextFieldValue, snapshot: Boolean = true) {
         val now = System.currentTimeMillis()
-        if (snapshot && v.text != body.text && (now - lastSnap > 800 || undo.isEmpty())) { undo.addLast(body); if (undo.size > 200) undo.removeFirst(); redo.clear(); lastSnap = now }
+        if (snapshot && v.text != body.text && (now - lastSnap > 800 || undo.isEmpty())) { undo.addLast(body); if (undo.size > 200) undo.removeFirst()
+            // A long note would fill the memory with copies of itself.
+            while (undo.size > 5 && undo.size.toLong() * v.text.length > 12_000_000) undo.removeFirst()
+             redo.clear(); lastSnap = now }
         body = v; tick++
     }
     fun insertText(t: String) {
@@ -852,7 +870,8 @@ private fun NoteEditor(note: Note, onComputer: Boolean, folders: List<String>, a
     val margin = with(androidx.compose.ui.platform.LocalDensity.current) { 56.dp.toPx() }
     val focusedSince = remember(bodyFocused) { android.os.SystemClock.uptimeMillis() }
     LaunchedEffect(body.selection.end, bodyLayout, segLayout, visible, bodyFocused) {
-        if (!bodyFocused || visible <= 0) return@LaunchedEffect
+        if (!bodyFocused || visible <= 0 || long) return@LaunchedEffect
+        away?.let { if (it.second === body) return@LaunchedEffect else away = null }
         // A tap gives the page focus first and moves the cursor there a moment later: going to the old place in between made the page lurch.
         delay(250 - (android.os.SystemClock.uptimeMillis() - focusedSince))
         val inSeg = focusedSeg >= 0
@@ -871,10 +890,12 @@ private fun NoteEditor(note: Note, onComputer: Boolean, folders: List<String>, a
             context.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(((if (title.isNotBlank()) "# $title\n\n" else "") + body.text).toByteArray()) }
         }
     }
-    var preview by rememberSaveable(note.id) { mutableStateOf(note.body.isNotBlank() && context.prefs("scribble").getBoolean("openInPreview", false)) }
     // Writing: the scene slows right down so it never pulls at your eye, and every hundred words you add gets a small burst.
     SceneMoodEffect(SceneMood(energy = .4f, glyphs = listOf("✎", "¶", "•", "·")))
-    val wordCount = remember(body.text) { countWords(body.text) }
+    val wordCount = if (!long) remember(body.text) { countWords(body.text) } else produceState(remember(note.id) { countWords(note.body) }, body.text) { delay(400); value = withContext(Dispatchers.Default) { countWords(body.text) } }.value
+    // Read through once the text rests, not at every letter.
+    val ticks by produceState(if (long) null else current.checklist, current.body) { if (long) delay(400); val n = current; value = withContext(Dispatchers.Default) { n.checklist } }
+    val heads by produceState(emptyList<Head>(), body.text) { if (value.isNotEmpty()) delay(300); value = withContext(Dispatchers.Default) { headsOf(body.text) } }
     val hundreds = wordCount / 100
     var bestHundreds by remember(note.id) { mutableIntStateOf(hundreds) }
     LaunchedEffect(hundreds) { if (hundreds > bestHundreds) { bestHundreds = hundreds; WonderMood.celebrate(listOf("${hundreds * 100}", "✎", "✦")) } }
@@ -920,19 +941,52 @@ private fun NoteEditor(note: Note, onComputer: Boolean, folders: List<String>, a
             strip()
             // Whether this is on a computer and has arrived there. Above the page, so it is there however far you have scrolled.
             if (onSynced != null) OnComputerBadge(Modifier.padding(start = 14.dp, end = 14.dp, top = 6.dp), onSynced, syncWaiting)
-            Column(Modifier.weight(1f).onSizeChanged { visible = it.height }.verticalScroll(bodyScroll).onGloballyPositioned { page = it }.padding(horizontal = 20.dp, vertical = 12.dp)) {
+            val sp = sp0
+            val fontPx = sp.getInt("fontSize", 16)
+            val ruled = p.text.copy(alpha = if (p.dark) .08f else .07f)
+            val live = remember(p, fontPx, sp.getBoolean("livePreview", true)) { if (sp.getBoolean("livePreview", true)) LiveMarkdown(p, fontPx) else androidx.compose.ui.text.input.VisualTransformation.None }
+            val onBody: (TextFieldValue) -> TextFieldValue = { v ->
+                val cont = continueList(body.text, v.text, v.selection.start)
+                val table = if (cont == null) convertPastedTable(body, v, context) else null
+                (if (cont != null) TextFieldValue(cont.first, TextRange(cont.second)) else table ?: v).also { setBody(it) }
+            }
+            val top: @Composable () -> Unit = {
                 BasicTextField(title, { title = it.take(200).replace("\n", "") }, Modifier.fillMaxWidth().focusRequester(titleFocus),
                     textStyle = MaterialTheme.typography.headlineSmall.copy(color = p.text, fontWeight = FontWeight.SemiBold),
                     cursorBrush = SolidColor(p.accent), keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                     decorationBox = { inner -> if (title.isEmpty()) Text("Title", style = MaterialTheme.typography.headlineSmall, color = p.secondaryText.copy(alpha = .6f)); inner() })
                 Text(DateUtils.formatDateTime(context, current.updated, DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_SHOW_YEAR), style = MaterialTheme.typography.labelSmall, color = p.secondaryText, modifier = Modifier.padding(vertical = 6.dp))
-                val sp = context.prefs("scribble")
-                val fontPx = sp.getInt("fontSize", 16)
+            }
+            val links: @Composable () -> Unit = {
+                // Backlinks, like Obsidian: every note that links here, while you edit as well as in preview.
+                val me = (title.ifBlank { current.displayTitle }).lowercase()
+                // Worked out off the main thread: scanning a big vault on every autosave froze typing (12-04 ANR report).
+                val back by produceState(emptyList<Note>(), allNotes.size, me) {
+                    val all = allNotes.toList(); val id = current.id
+                    value = withContext(Dispatchers.Default) { all.filter { it.id != id && it.trashed == 0L && me in it.links } }
+                }
+                if (back.isNotEmpty()) {
+                    Spacer(Modifier.height(24.dp)); SectionLabel("Linked from ${back.size} note${if (back.size == 1) "" else "s"}")
+                    back.forEach { b -> Text("↩ " + b.displayTitle, Modifier.clickable { onOpenLink(b.displayTitle) }.padding(vertical = 6.dp), color = p.accent, style = MaterialTheme.typography.bodyLarge) }
+                }
+            }
+            if (long && !preview) Box(Modifier.weight(1f).fillMaxWidth()) {
+                // The very same letters as in the usual editor, so a note doesn't change its looks when it gets long.
+                val usual = MaterialTheme.typography.bodyLarge; val density = androidx.compose.ui.platform.LocalDensity.current
+                val sizePx = with(density) { fontPx.sp.toPx() }
+                val spacing = usual.letterSpacing.let { if (it.isSp) with(density) { it.toPx() } / sizePx else if (it.isEm) it.value else 0f }
+                val face by androidx.compose.ui.platform.LocalFontFamilyResolver.current.resolve(if (sp.getBoolean("monoEditor", false)) androidx.compose.ui.text.font.FontFamily.Monospace else usual.fontFamily, usual.fontWeight ?: FontWeight.Normal)
+                LongEditor(longState, body, place.first, live as? LiveMarkdown, LongLook(p.text.toArgb(), p.accent.toArgb(), if (sp.getBoolean("rules", true)) ruled.toArgb() else 0, fontPx.toFloat(), sizePx, spacing, face as? android.graphics.Typeface ?: android.graphics.Typeface.DEFAULT, sp.getInt("lineSpacing", 160), sp.getBoolean("caps", true), sp.getBoolean("autoCorrect", true), with(androidx.compose.ui.platform.LocalDensity.current) { 20.dp.roundToPx() }),
+                    { v -> if (v.text == body.text) { body = v; v } else onBody(v) }, { bodyFocused = it }, Modifier.fillMaxSize(),
+                    above = { Column(Modifier.padding(top = 12.dp)) { top(); if (remember(note.id) { splitSegments(note.body).any { it.table } }) Text("This note is long, so its tables are shown as text here. The preview shows them as tables.", Modifier.padding(vertical = 6.dp), style = MaterialTheme.typography.bodySmall, color = p.secondaryText) } },
+                    below = { Column(Modifier.padding(bottom = 12.dp)) { links() } })
+                SideScroller({ if (longState.max > 0) longState.at.toFloat() / longState.max else 0f }, { if (longState.high <= 0) 0f else longState.high.toFloat() / (longState.max + longState.high) }, rememberMoving { longState.at }, heads, { longState.where(it.at) }, { longState.to((it * longState.max).toInt()) }, Modifier.fillMaxWidth())
+            } else Box(Modifier.weight(1f).fillMaxWidth()) {
+            Column(Modifier.fillMaxSize().onSizeChanged { visible = it.height }.pointerInput(note.id) { awaitEachGesture { awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial); away = null } }.verticalScroll(bodyScroll).onGloballyPositioned { page = it }.padding(horizontal = 20.dp, vertical = 12.dp)) {
+                top()
                 val lineHeight = (fontPx * sp.getInt("lineSpacing", 160) / 100f).sp
                 val showRules = sp.getBoolean("rules", true)
                 val mono = sp.getBoolean("monoEditor", false)
-                val ruled = p.text.copy(alpha = if (p.dark) .08f else .07f)
-                val live = remember(p, fontPx, sp.getBoolean("livePreview", true)) { if (sp.getBoolean("livePreview", true)) LiveMarkdown(p, fontPx) else androidx.compose.ui.text.input.VisualTransformation.None }
                 if (preview) {
                     MarkdownView(body.text, onToggle = { line -> setBody(TextFieldValue(toggleLine(body.text, line))) }, onLink = onOpenLink, onReplace = { setBody(TextFieldValue(it)) })
                 } else {
@@ -963,14 +1017,9 @@ private fun NoteEditor(note: Note, onComputer: Boolean, folders: List<String>, a
                         Text("Tables show as text so you can select across them", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = p.text)
                         TextButton(onClick = { tablesAsText = false; setBody(body.copy(selection = TextRange(sel.max)), snapshot = false) }) { Text("Show tables") }
                     }
-                    val onBody: (TextFieldValue) -> Unit = { v ->
-                        val cont = continueList(body.text, v.text, v.selection.start)
-                        val table = if (cont == null) convertPastedTable(body, v, context) else null
-                        if (cont != null) setBody(TextFieldValue(cont.first, TextRange(cont.second))) else if (table != null) setBody(table) else setBody(v)
-                    }
-                    if (single) BasicTextField(body, onBody, Modifier.fillMaxWidth().defaultMinSize(minHeight = 400.dp).focusRequester(bodyFocus).onGloballyPositioned { bodyAt = it }.onFocusChanged { bodyFocused = it.isFocused; singleFocused = it.isFocused }.drawBehind {
+                    if (single) BasicTextField(body, { onBody(it) }, Modifier.fillMaxWidth().defaultMinSize(minHeight = 400.dp).focusRequester(bodyFocus).onGloballyPositioned { bodyAt = it }.onFocusChanged { bodyFocused = it.isFocused; singleFocused = it.isFocused }.drawBehind {
                     // A rule under each real line of text (headings are taller), then evenly spaced below the last one.
-                    val step = lineHeight.toPx()
+                    val step = fontPx.sp.toPx() * sp.getInt("lineSpacing", 160) / 100f
                     val lay = bodyLayout
                     var y = step - 2
                     if (showRules && lay != null && lay.lineCount > 0) {
@@ -994,7 +1043,7 @@ private fun NoteEditor(note: Note, onComputer: Boolean, folders: List<String>, a
                                 val local = if (inSeg) TextRange((body.selection.start - sg.start).coerceIn(0, shown.length), (body.selection.end - sg.start).coerceIn(0, shown.length)) else TextRange.Zero
                                 BasicTextField(TextFieldValue(shown, local), { v -> onBody(TextFieldValue(body.text.replaceRange(sg.start, sg.end, v.text + raw.substring(shown.length)), TextRange(sg.start + v.selection.start, sg.start + v.selection.end))) },
                                     Modifier.fillMaxWidth().defaultMinSize(minHeight = if (i == segs.lastIndex) 240.dp else 30.dp).focusRequester(segFocus[i]).onGloballyPositioned { segAt[i] = it }.onFocusChanged { if (it.isFocused) { focusedSeg = i; bodyFocused = true } else if (focusedSeg == i) { focusedSeg = -1; bodyFocused = false } }.drawBehind {
-                                        val step = lineHeight.toPx()
+                                        val step = fontPx.sp.toPx() * sp.getInt("lineSpacing", 160) / 100f
                                         var y = step - 2
                                         if (showRules) while (y < size.height) { drawLine(ruled, Offset(0f, y), Offset(size.width, y), 1.5f); y += step }
                                     }, textStyle = MaterialTheme.typography.bodyLarge.copy(color = p.text, lineHeight = lineHeight, fontSize = fontPx.sp, fontFamily = if (mono) androidx.compose.ui.text.font.FontFamily.Monospace else MaterialTheme.typography.bodyLarge.fontFamily), cursorBrush = SolidColor(p.accent), onTextLayout = { bodyLayout = it }, visualTransformation = live,
@@ -1014,17 +1063,16 @@ private fun NoteEditor(note: Note, onComputer: Boolean, folders: List<String>, a
                         }
                     }
                 }
-                // Backlinks, like Obsidian: every note that links here, while you edit as well as in preview.
-                val me = (title.ifBlank { current.displayTitle }).lowercase()
-                // Worked out off the main thread: scanning a big vault on every autosave froze typing (12-04 ANR report).
-                val back by produceState(emptyList<Note>(), allNotes.size, me) {
-                    val all = allNotes.toList(); val id = current.id
-                    value = withContext(Dispatchers.Default) { all.filter { it.id != id && it.trashed == 0L && me in it.links } }
-                }
-                if (back.isNotEmpty()) {
-                    Spacer(Modifier.height(24.dp)); SectionLabel("Linked from ${back.size} note${if (back.size == 1) "" else "s"}")
-                    back.forEach { b -> Text("↩ " + b.displayTitle, Modifier.clickable { onOpenLink(b.displayTitle) }.padding(vertical = 6.dp), color = p.accent, style = MaterialTheme.typography.bodyLarge) }
-                }
+                links()
+            }
+            // Where a heading is: measured in the page itself, or in the preview judged by how far into the text it is.
+            fun whereIs(h: Head): Float {
+                if (bodyScroll.maxValue <= 0) return 0f
+                val lay = bodyLayout; val pg = page?.takeIf { it.isAttached }; val at = bodyAt?.takeIf { it.isAttached }
+                if (!preview && lay != null && pg != null && at != null && lay.layoutInput.text.length == body.text.length) return pg.localPositionOf(at, Offset(0f, lay.getLineTop(lay.getLineForOffset(h.at.coerceAtMost(body.text.length))))).y / bodyScroll.maxValue
+                return h.at.toFloat() / body.text.length.coerceAtLeast(1) * (bodyScroll.maxValue + visible) / bodyScroll.maxValue
+            }
+            SideScroller({ if (bodyScroll.maxValue > 0) bodyScroll.value.toFloat() / bodyScroll.maxValue else 0f }, { if (visible <= 0) 0f else visible.toFloat() / (bodyScroll.maxValue + visible) }, { bodyScroll.isScrollInProgress }, heads, ::whereIs, { f -> away = null; insertScope.launch { bodyScroll.scrollTo((f * bodyScroll.maxValue).toInt()) } }, Modifier.fillMaxWidth())
             }
             if (bodyFocused && !preview) LinkSuggestions(body, linkTitles, onChange = { setBody(it) }, onOpen = onOpenLink)
             if (bodyFocused && !preview && sp0.getBoolean("editorBar", true)) {
@@ -1035,10 +1083,11 @@ private fun NoteEditor(note: Note, onComputer: Boolean, folders: List<String>, a
             }
             if (context.prefs("scribble").getBoolean("showStats", true)) Row(Modifier.fillMaxWidth().background(p.panel.copy(alpha = .7f)).padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 val words = wordCount + countWords(title)
-                Text("$words word${if (words == 1) "" else "s"} · ${body.text.length} characters · ${(words / 220).coerceAtLeast(if (words > 0) 1 else 0)} min read",
-                    style = MaterialTheme.typography.labelMedium, color = p.secondaryText, modifier = Modifier.weight(1f))
+                val minutes = (words / 220).coerceAtLeast(if (words > 0) 1 else 0)
+                Text("%,d word%s · %,d characters · %s".format(words, if (words == 1) "" else "s", body.text.length, if (minutes >= 60) "${(minutes + 30) / 60} h" else "$minutes min read"),
+                    maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium, color = p.secondaryText, modifier = Modifier.weight(1f))
                 Text(if (failed) "Not saved yet" else if (saving || body.text != current.body || title != current.title) "Saving" else if (onComputer) "" else "Saved", Modifier.padding(end = 8.dp), style = MaterialTheme.typography.labelMedium, color = if (failed) p.danger else p.secondaryText)
-                current.checklist?.let { (d, t) -> Text("☑ $d/$t", style = MaterialTheme.typography.labelMedium, color = p.accent) }
+                ticks?.let { (d, t) -> Text("☑ $d/$t", style = MaterialTheme.typography.labelMedium, color = p.accent) }
             }
         }
     }

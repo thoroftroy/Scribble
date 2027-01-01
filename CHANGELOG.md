@@ -1,5 +1,12 @@
 # Scribble changelog
 
+## Unreleased
+
+- **Long notes and big text files are fast.** Typing in a long file used to lay out the whole file again at every letter. Now only the paragraph you type in is, so a file of 400,000 characters types like an empty note. Undo, formatting, lists and links work as before
+- **A handle at the side to get around**, like in Google Docs: drag it to fly through a note, with its headings beside it. Tap a heading to go there
+- **You stay where you were.** Going to another app or another tab and back no longer scrolls the note to the cursor or the end
+- The line with words and characters stays on one line, and the ruled lines below the text keep the distance of the text with large system fonts
+
 ## v0.14.1
 
 - **Cards no longer lie over each other** (reported 25 December). The animation that moved cards to a new place is gone from this view: it could leave cards drawn where they used to be. Sketches keep the same height while their picture loads, so the cards under them stay put

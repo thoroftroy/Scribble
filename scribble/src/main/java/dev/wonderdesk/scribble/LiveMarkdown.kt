@@ -62,11 +62,18 @@ class LiveMarkdown(private val p: WonderPalette, private val baseSize: Int) : Vi
 
     private val faint get() = SpanStyle(color = p.secondaryText.copy(alpha = .55f))
 
-    fun style(s: String): AnnotatedString {
+    /** Whether the line that starts at [at] is inside a ``` block. */
+    fun inFence(s: CharSequence, at: Int): Boolean {
+        var inside = false; var n = 0
+        while (n < at) { if (s[n] == '`' && n + 2 < at && s[n + 1] == '`' && s[n + 2] == '`' && (n == 0 || s[n - 1] == '\n')) { inside = !inside; n += 3 } else n++ }
+        return inside
+    }
+
+    fun style(s: String, all: Boolean = false, fence: Boolean = false): AnnotatedString {
         val b = AnnotatedString.Builder(s)
-        if (s.length > 60_000) return b.toAnnotatedString()   // very long files: keep typing instant
+        if (!all && s.length > 60_000) return b.toAnnotatedString()   // very long files: keep typing instant
         var lineStart = 0
-        var inFence = false
+        var inFence = fence
         for (line in s.split('\n')) {
             val end = lineStart + line.length
             val t = line.trimStart()
@@ -195,9 +202,10 @@ fun FormatBar(value: TextFieldValue, onChange: (TextFieldValue) -> Unit, onMore:
 /** The unfinished "[[query" just before the cursor, as (start of query, query), or null. */
 fun openLinkQuery(v: TextFieldValue): Pair<Int, String>? {
     if (!v.selection.collapsed) return null
-    val before = v.text.substring(0, v.selection.start)
+    // Only the end of it can matter, and a file of a few hundred pages is a lot to look through at every letter.
+    val from = (v.selection.start - 84).coerceAtLeast(0); val before = v.text.substring(from, v.selection.start)
     val m = Regex("\\[\\[([^\\]\\[\\n|#]{0,80})$").find(before) ?: return null
-    return (m.range.first + 2) to m.groupValues[1]
+    return (from + m.range.first + 2) to m.groupValues[1]
 }
 
 /** The name of the complete [[link]] the cursor is inside, if any. */
